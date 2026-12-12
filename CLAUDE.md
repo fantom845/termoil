@@ -10,7 +10,12 @@ cargo run             # run termoil
 cargo build --release # release binary at target/release/termoil
 ```
 
-No test suite yet (`cargo test` runs 0 tests).
+```bash
+cargo test                                                             # unit tests
+cargo test --release --test stress -- --ignored --test-threads=1      # stress gate (S1 throughput, S3 churn, S4 detection)
+```
+
+Stress knobs: `STRESS_SECS` (S1 duration, default 20), `STRESS_CYCLES` (S3 cycles, default 100), `STRESS_FLOOD_PANES` (S1 flooding panes, default 8), `STRESS_PROFILE=ci` (3x latency limits for shared CI runners). Set `TERMOIL_METRICS=<path>` to make termoil write `frame_us`, `echo_us` and `attention` lines to that file. Every release must pass the stress gate before it is tagged.
 
 ## Architecture
 
@@ -27,7 +32,10 @@ Detection: vt100 screen → watchdog regex near cursor → attention flag → bl
 Entry point. Owns `App` struct which holds all state: panes, selection, zoom, watchdog, attention flags, tick counter. Runs the 16ms event loop that drains PTY output, draws UI, and routes keyboard/mouse input. Handles terminal resize events by propagating new dimensions to all PTY panes.
 
 ### src/pty.rs
-`Pane` struct wraps a forked child process with a PTY master fd. A background thread reads from the master fd and sends chunks via `mpsc::channel`. `read_available()` feeds chunks to the `vt100::Parser`, detects DSR cursor queries (`\x1b[6n`) across chunk boundaries using a 3-byte tail buffer, and responds with real cursor position. Also reaps zombie children via `waitpid(WNOHANG)`.
+`Pane` struct wraps a forked child process with a PTY master fd. A background thread owns a dup of the master fd, waits with `select()` (50 ms timeout, checks a stop flag set in `Drop`) and sends chunks through a bounded `mpsc::sync_channel` (16 chunks). `read_available()` processes at most 64 KB per pane per tick, feeds chunks to the `vt100::Parser`, detects DSR cursor queries (`\x1b[6n`) across chunk boundaries using a 3-byte tail buffer, and responds with real cursor position. Pane sizes are clamped to at least 2x2. `reap_exited_children()` reaps all exited children with `waitpid(-1, WNOHANG)` once per tick.
+
+### src/metrics.rs
+Optional timing output for the stress harness, enabled by `TERMOIL_METRICS`.
 
 ### src/ui.rs
 Rendering layer. `draw()` dispatches to `draw_grid()` or `draw_zoomed()`, then draws a one-line status bar with key hints and attention queue summary. Grid layout is computed by `grid_dimensions()` (1→1x1, 2→1x2, 3-4→2x2, 5-6→2x3, 7-9→3x3). Pane content is rendered cell-by-cell from vt100 to ratatui buffer preserving colors/attributes via `render_pane_cells()`. Color constants: `CYAN` (accent/titles/selection), `ALERT`/`ALERT_DIM` (blinking red), `DIM` (unselected), `BG` (background), `STATUS_BG` (status line).
@@ -39,7 +47,10 @@ Rendering layer. `draw()` dispatches to `draw_grid()` or `draw_zoomed()`, then d
 
 - **PTY via nix/libc, not portable-pty** - portable-pty conflicted with crossterm's raw mode. Direct `fork()`+`openpty()` gives full control.
 - **vt100 crate for terminal emulation** - handles cursor positioning, colors, scrollback. Raw string appending produced garbled output.
-- **Echo disabled on PTY slave** - prevents DSR responses from looping back through line discipline.
+- **Default termios on the PTY slave (ECHO on)** - like every terminal emulator. Turning ECHO off hid typed input in bash/readline and in canonical-mode prompts (`read`, Python `input()`). Apps that query the cursor do so in raw mode, so DSR replies are not echoed.
+- **Reader thread owns a dup of the master fd and never blocks in `read()` during `close()`** - on macOS, `close()` of a PTY master blocks while another thread is in `read()` on it, which hung termoil on quit in an unkillable state.
+- **Bounded queue + per-tick byte budget** - an unbounded drain livelocked the UI under `yes`-style floods; the bounded queue applies normal PTY backpressure to the child.
+- **Minimum pane size 2x2** - vt100 0.15.2 panics on 1-row grids (u16 underflow in `col_wrap`), and a parser that was ever 1 row stays broken.
 - **Watchdog skipped while zoomed** - performance optimization; user is already looking at the pane.
 - **Cell-by-cell rendering** - copies vt100 cells directly to ratatui buffer instead of using `Paragraph` widget. Required for accurate color/attribute reproduction.
 
