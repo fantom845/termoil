@@ -1,5 +1,4 @@
 use anyhow::Result;
-use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::pty::openpty;
 use nix::sys::termios::{self, SetArg};
 use nix::unistd::{close, dup2, execvp, fork, read, setsid, write as nix_write, ForkResult, Pid};
@@ -9,7 +8,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 const PTY_READ_BUF_SIZE: usize = 16384;
-const PTY_IDLE_SLEEP_MS: u64 = 5;
 
 pub struct Pane {
     parser: vt100::Parser,
@@ -26,7 +24,6 @@ impl Pane {
         let master_raw = pty.master.as_raw_fd();
         let slave_raw = pty.slave.as_raw_fd();
 
-        // Set terminal size on the slave
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -57,17 +54,11 @@ impl Pane {
                 std::process::exit(1);
             }
             ForkResult::Parent { child } => {
-                // Disable echo on slave before dropping so DSR responses aren't echoed
                 if let Ok(mut attrs) = termios::tcgetattr(&pty.slave) {
                     attrs.local_flags.remove(termios::LocalFlags::ECHO);
                     let _ = termios::tcsetattr(&pty.slave, SetArg::TCSANOW, &attrs);
                 }
                 drop(pty.slave);
-
-                let flags = fcntl(master_raw, FcntlArg::F_GETFL)?;
-                let mut new_flags = OFlag::from_bits_truncate(flags);
-                new_flags.insert(OFlag::O_NONBLOCK);
-                fcntl(master_raw, FcntlArg::F_SETFL(new_flags))?;
 
                 let (tx, rx) = mpsc::channel();
 
@@ -80,9 +71,6 @@ impl Pane {
                                 if tx.send(buf[..n].to_vec()).is_err() {
                                     break;
                                 }
-                            }
-                            Err(nix::errno::Errno::EAGAIN) => {
-                                thread::sleep(std::time::Duration::from_millis(PTY_IDLE_SLEEP_MS));
                             }
                             Err(_) => break,
                         }
@@ -108,7 +96,6 @@ impl Pane {
                 Ok(data) => {
                     self.output_generation = self.output_generation.wrapping_add(1);
 
-                    // Check for DSR across chunk boundary
                     let mut check = std::mem::take(&mut self.dsr_tail);
                     check.extend_from_slice(&data);
                     for window in check.windows(4) {
@@ -131,7 +118,6 @@ impl Pane {
             let _ = self.write_bytes(resp.as_bytes());
         }
 
-        // Reap zombie child
         use nix::sys::wait::{waitpid, WaitPidFlag};
         let _ = waitpid(self.child_pid, Some(WaitPidFlag::WNOHANG));
     }
@@ -184,8 +170,6 @@ impl Pane {
             return String::new();
         }
 
-        // `cursor_row` is based on terminal rows; `contents.lines()` omits some trailing empty rows.
-        // Clamp to the available slice bounds to avoid out-of-range panics.
         let clamped_row = cursor_row.min(lines.len().saturating_sub(1));
         let start = clamped_row.saturating_sub(5);
         let end = clamped_row + 1;

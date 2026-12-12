@@ -41,6 +41,49 @@ fn mouse_modifier_bits(modifiers: KeyModifiers) -> u8 {
     bits
 }
 
+fn xterm_modifier_param(modifiers: KeyModifiers) -> u8 {
+    let mut param = 1;
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        param += 1;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        param += 2;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        param += 4;
+    }
+    param
+}
+
+fn with_alt_prefix(mut bytes: Vec<u8>, modifiers: KeyModifiers) -> Vec<u8> {
+    if modifiers.contains(KeyModifiers::ALT) {
+        let mut prefixed = Vec::with_capacity(bytes.len() + 1);
+        prefixed.push(0x1b);
+        prefixed.append(&mut bytes);
+        prefixed
+    } else {
+        bytes
+    }
+}
+
+fn csi_cursor_key(final_byte: char, modifiers: KeyModifiers) -> Vec<u8> {
+    let modifier_param = xterm_modifier_param(modifiers);
+    if modifier_param == 1 {
+        format!("\x1b[{}", final_byte).into_bytes()
+    } else {
+        format!("\x1b[1;{}{}", modifier_param, final_byte).into_bytes()
+    }
+}
+
+fn csi_tilde_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
+    let modifier_param = xterm_modifier_param(modifiers);
+    if modifier_param == 1 {
+        format!("\x1b[{}~", code).into_bytes()
+    } else {
+        format!("\x1b[{};{}~", code, modifier_param).into_bytes()
+    }
+}
+
 fn encode_xterm_mouse(
     encoding: vt100::MouseProtocolEncoding,
     cb: u8,
@@ -113,10 +156,12 @@ impl App {
         for pane in &mut self.panes {
             pane.read_available();
         }
-        if self.zoomed {
-            return;
-        }
         for (i, pane) in self.panes.iter().enumerate() {
+            if self.zoomed && i == self.selected {
+                self.attention[i] = false;
+                self.attention_since[i] = None;
+                continue;
+            }
             let raw_attention = self
                 .watchdog
                 .needs_attention(&pane.cursor_line(), &pane.lines_near_cursor());
@@ -289,7 +334,6 @@ impl App {
         };
 
         let mut new_idx = new_row * cols + new_col;
-        // Clamp to last pane on the target row if column doesn't exist
         if new_idx >= count && new_row * cols < count {
             new_idx = count - 1;
         }
@@ -305,25 +349,73 @@ impl App {
         let pane = &mut self.panes[self.selected];
         let bytes: Vec<u8> = match key {
             KeyCode::Char(c) => {
-                if modifiers.contains(KeyModifiers::CONTROL) {
-                    vec![(c as u8) & 0x1f]
+                let mut bytes = if modifiers.contains(KeyModifiers::CONTROL) {
+                    if c.is_ascii() {
+                        vec![(c as u8) & 0x1f]
+                    } else {
+                        c.to_string().into_bytes()
+                    }
                 } else {
                     c.to_string().into_bytes()
+                };
+                if modifiers.contains(KeyModifiers::ALT) {
+                    let mut prefixed = Vec::with_capacity(bytes.len() + 1);
+                    prefixed.push(0x1b);
+                    prefixed.append(&mut bytes);
+                    prefixed
+                } else {
+                    bytes
                 }
             }
-            KeyCode::Enter => vec![b'\r'],
-            KeyCode::Backspace => vec![127],
-            KeyCode::Tab => vec![b'\t'],
-            KeyCode::Up => vec![27, 91, 65],
-            KeyCode::Down => vec![27, 91, 66],
-            KeyCode::Right => vec![27, 91, 67],
-            KeyCode::Left => vec![27, 91, 68],
+            KeyCode::Enter => {
+                if modifiers.contains(KeyModifiers::SHIFT)
+                    && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                {
+                    vec![b'\n']
+                } else {
+                    with_alt_prefix(vec![b'\r'], modifiers)
+                }
+            }
+            KeyCode::Backspace => with_alt_prefix(vec![127], modifiers),
+            KeyCode::Tab => with_alt_prefix(vec![b'\t'], modifiers),
+            KeyCode::BackTab => vec![27, 91, 90],
+            KeyCode::Up => csi_cursor_key('A', modifiers),
+            KeyCode::Down => csi_cursor_key('B', modifiers),
+            KeyCode::Right => csi_cursor_key('C', modifiers),
+            KeyCode::Left => csi_cursor_key('D', modifiers),
             KeyCode::Esc => vec![27],
-            KeyCode::PageUp => vec![27, 91, 53, 126],
-            KeyCode::PageDown => vec![27, 91, 54, 126],
-            KeyCode::Home => vec![27, 91, 72],
-            KeyCode::End => vec![27, 91, 70],
-            KeyCode::Delete => vec![27, 91, 51, 126],
+            KeyCode::PageUp => csi_tilde_key(5, modifiers),
+            KeyCode::PageDown => csi_tilde_key(6, modifiers),
+            KeyCode::Home => csi_cursor_key('H', modifiers),
+            KeyCode::End => csi_cursor_key('F', modifiers),
+            KeyCode::Delete => csi_tilde_key(3, modifiers),
+            KeyCode::Insert => csi_tilde_key(2, modifiers),
+            KeyCode::F(n) if (1..=4).contains(&n) => {
+                let base = match n {
+                    1 => 'P',
+                    2 => 'Q',
+                    3 => 'R',
+                    _ => 'S',
+                };
+                if xterm_modifier_param(modifiers) > 1 {
+                    format!("\x1b[1;{}{}", xterm_modifier_param(modifiers), base).into_bytes()
+                } else {
+                    format!("\x1bO{}", base).into_bytes()
+                }
+            }
+            KeyCode::F(n) if (5..=12).contains(&n) => {
+                let code = match n {
+                    5 => 15,
+                    6 => 17,
+                    7 => 18,
+                    8 => 19,
+                    9 => 20,
+                    10 => 21,
+                    11 => 23,
+                    _ => 24,
+                };
+                csi_tilde_key(code, modifiers)
+            }
             _ => return,
         };
         let _ = pane.write_bytes(&bytes);
@@ -442,7 +534,8 @@ fn run<B: Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> Res
                                     app.zoomed = true;
                                     app.scroll_offset = 0;
                                     if let Some(pane) = app.panes.get_mut(app.selected) {
-                                        let (rows, cols) = zoom_inner_size(size.height, size.width);
+                                        let (rows, cols) =
+                                            zoom_inner_size(size.height, size.width);
                                         pane.resize(rows, cols);
                                     }
                                 }
@@ -455,7 +548,8 @@ fn run<B: Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> Res
                                     app.zoomed = true;
                                     app.scroll_offset = 0;
                                     if let Some(pane) = app.panes.get_mut(app.selected) {
-                                        let (rows, cols) = zoom_inner_size(size.height, size.width);
+                                        let (rows, cols) =
+                                            zoom_inner_size(size.height, size.width);
                                         pane.resize(rows, cols);
                                     }
                                 }
@@ -478,6 +572,15 @@ impl App {
         if let Some(pane) = self.panes.get_mut(self.selected) {
             let mode = pane.mouse_protocol_mode();
             if mode == vt100::MouseProtocolMode::None {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        let _ = pane.write_bytes(&[27, 91, 65]);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        let _ = pane.write_bytes(&[27, 91, 66]);
+                    }
+                    _ => {}
+                }
                 return;
             }
 
@@ -485,7 +588,6 @@ impl App {
                 return;
             }
 
-            // Zoomed mode uses a full-frame block with 1-cell border.
             if mouse.column == 0
                 || mouse.row == 0
                 || mouse.column >= term_area.width.saturating_sub(1)
