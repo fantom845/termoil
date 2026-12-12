@@ -348,3 +348,50 @@ fn draw_zoomed(frame: &mut Frame, app: &App, area: Rect) {
         frame.set_cursor_position((cx, cy));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_pane_areas, grid_dimensions};
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn grid_dimensions_for_each_count() {
+        let expected = [
+            (1, (1, 1)),
+            (2, (1, 2)),
+            (3, (2, 2)),
+            (4, (2, 2)),
+            (5, (2, 3)),
+            (6, (2, 3)),
+            (7, (3, 3)),
+            (8, (3, 3)),
+            (9, (3, 3)),
+        ];
+        for (count, dims) in expected {
+            assert_eq!(grid_dimensions(count), dims, "count {count}");
+        }
+    }
+
+    #[test]
+    fn pane_areas_fit_and_do_not_overlap() {
+        let area = Rect::new(0, 7, 211, 50);
+        for count in 1..=9 {
+            let areas = compute_pane_areas(area, count);
+            assert_eq!(areas.len(), count);
+            for (i, a) in areas.iter().enumerate() {
+                assert!(a.width > 0 && a.height > 0, "count {count} pane {i} empty");
+                assert_eq!(a.intersection(area), *a, "count {count} pane {i} outside");
+                for b in &areas[i + 1..] {
+                    assert!(!a.intersects(*b), "count {count} panes overlap");
+                }
+            }
+            let total: u32 = areas.iter().map(|a| a.area()).sum();
+            assert_eq!(total, area.area(), "count {count} leaves gaps");
+        }
+    }
+
+    #[test]
+    fn no_panes_no_areas() {
+        assert!(compute_pane_areas(Rect::new(0, 0, 80, 24), 0).is_empty());
+    }
+}

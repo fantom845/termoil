@@ -1,3 +1,4 @@
+mod metrics;
 mod pty;
 mod ui;
 mod watchdog;
@@ -15,7 +16,7 @@ use crossterm::{
 use pty::Pane;
 use ratatui::prelude::*;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const UI_POLL_MS: u64 = 16;
 
@@ -123,10 +124,11 @@ pub struct App {
     pub scroll_offset: u16,
     attention_since: Vec<Option<u64>>,
     acknowledged_generation: Vec<Option<u64>>,
+    metrics: metrics::Metrics,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(metrics: metrics::Metrics) -> Self {
         Self {
             panes: Vec::new(),
             selected: 0,
@@ -138,6 +140,7 @@ impl App {
             scroll_offset: 0,
             attention_since: Vec::new(),
             acknowledged_generation: Vec::new(),
+            metrics,
         }
     }
 
@@ -156,6 +159,7 @@ impl App {
         for pane in &mut self.panes {
             pane.read_available();
         }
+        pty::reap_exited_children();
         for (i, pane) in self.panes.iter().enumerate() {
             if self.zoomed && i == self.selected {
                 self.attention[i] = false;
@@ -174,6 +178,7 @@ impl App {
             if effective_attention {
                 if self.attention_since[i].is_none() {
                     self.attention_since[i] = Some(self.tick);
+                    self.metrics.attention(i);
                 }
             } else {
                 self.attention_since[i] = None;
@@ -346,84 +351,89 @@ impl App {
         if self.panes.is_empty() || !self.zoomed {
             return;
         }
-        let pane = &mut self.panes[self.selected];
-        let bytes: Vec<u8> = match key {
-            KeyCode::Char(c) => {
-                let mut bytes = if modifiers.contains(KeyModifiers::CONTROL) {
-                    if c.is_ascii() {
-                        vec![(c as u8) & 0x1f]
-                    } else {
-                        c.to_string().into_bytes()
-                    }
-                } else {
-                    c.to_string().into_bytes()
-                };
-                if modifiers.contains(KeyModifiers::ALT) {
-                    let mut prefixed = Vec::with_capacity(bytes.len() + 1);
-                    prefixed.push(0x1b);
-                    prefixed.append(&mut bytes);
-                    prefixed
-                } else {
-                    bytes
-                }
-            }
-            KeyCode::Enter => {
-                if modifiers.contains(KeyModifiers::SHIFT)
-                    && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
-                {
-                    vec![b'\n']
-                } else {
-                    with_alt_prefix(vec![b'\r'], modifiers)
-                }
-            }
-            KeyCode::Backspace => with_alt_prefix(vec![127], modifiers),
-            KeyCode::Tab => with_alt_prefix(vec![b'\t'], modifiers),
-            KeyCode::BackTab => vec![27, 91, 90],
-            KeyCode::Up => csi_cursor_key('A', modifiers),
-            KeyCode::Down => csi_cursor_key('B', modifiers),
-            KeyCode::Right => csi_cursor_key('C', modifiers),
-            KeyCode::Left => csi_cursor_key('D', modifiers),
-            KeyCode::Esc => vec![27],
-            KeyCode::PageUp => csi_tilde_key(5, modifiers),
-            KeyCode::PageDown => csi_tilde_key(6, modifiers),
-            KeyCode::Home => csi_cursor_key('H', modifiers),
-            KeyCode::End => csi_cursor_key('F', modifiers),
-            KeyCode::Delete => csi_tilde_key(3, modifiers),
-            KeyCode::Insert => csi_tilde_key(2, modifiers),
-            KeyCode::F(n) if (1..=4).contains(&n) => {
-                let base = match n {
-                    1 => 'P',
-                    2 => 'Q',
-                    3 => 'R',
-                    _ => 'S',
-                };
-                if xterm_modifier_param(modifiers) > 1 {
-                    format!("\x1b[1;{}{}", xterm_modifier_param(modifiers), base).into_bytes()
-                } else {
-                    format!("\x1bO{}", base).into_bytes()
-                }
-            }
-            KeyCode::F(n) if (5..=12).contains(&n) => {
-                let code = match n {
-                    5 => 15,
-                    6 => 17,
-                    7 => 18,
-                    8 => 19,
-                    9 => 20,
-                    10 => 21,
-                    11 => 23,
-                    _ => 24,
-                };
-                csi_tilde_key(code, modifiers)
-            }
-            _ => return,
-        };
-        let _ = pane.write_bytes(&bytes);
+        if let Some(bytes) = encode_key(key, modifiers) {
+            let pane = &mut self.panes[self.selected];
+            self.metrics
+                .key_sent(self.selected, pane.output_generation());
+            let _ = pane.write_bytes(&bytes);
+        }
     }
+
+    fn record_frame(&mut self, started: Instant) {
+        let panes = &self.panes;
+        self.metrics.frame(started.elapsed(), |idx| {
+            panes.get(idx).map(Pane::output_generation)
+        });
+    }
+}
+
+fn encode_key(key: KeyCode, modifiers: KeyModifiers) -> Option<Vec<u8>> {
+    let bytes = match key {
+        KeyCode::Char(c) => {
+            let bytes = if modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii() {
+                vec![(c as u8) & 0x1f]
+            } else {
+                c.to_string().into_bytes()
+            };
+            with_alt_prefix(bytes, modifiers)
+        }
+        KeyCode::Enter => {
+            if modifiers.contains(KeyModifiers::SHIFT)
+                && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+            {
+                vec![b'\n']
+            } else {
+                with_alt_prefix(vec![b'\r'], modifiers)
+            }
+        }
+        KeyCode::Backspace => with_alt_prefix(vec![127], modifiers),
+        KeyCode::Tab => with_alt_prefix(vec![b'\t'], modifiers),
+        KeyCode::BackTab => vec![27, 91, 90],
+        KeyCode::Up => csi_cursor_key('A', modifiers),
+        KeyCode::Down => csi_cursor_key('B', modifiers),
+        KeyCode::Right => csi_cursor_key('C', modifiers),
+        KeyCode::Left => csi_cursor_key('D', modifiers),
+        KeyCode::Esc => vec![27],
+        KeyCode::PageUp => csi_tilde_key(5, modifiers),
+        KeyCode::PageDown => csi_tilde_key(6, modifiers),
+        KeyCode::Home => csi_cursor_key('H', modifiers),
+        KeyCode::End => csi_cursor_key('F', modifiers),
+        KeyCode::Delete => csi_tilde_key(3, modifiers),
+        KeyCode::Insert => csi_tilde_key(2, modifiers),
+        KeyCode::F(n) if (1..=4).contains(&n) => {
+            let base = match n {
+                1 => 'P',
+                2 => 'Q',
+                3 => 'R',
+                _ => 'S',
+            };
+            if xterm_modifier_param(modifiers) > 1 {
+                format!("\x1b[1;{}{}", xterm_modifier_param(modifiers), base).into_bytes()
+            } else {
+                format!("\x1bO{}", base).into_bytes()
+            }
+        }
+        KeyCode::F(n) if (5..=12).contains(&n) => {
+            let code = match n {
+                5 => 15,
+                6 => 17,
+                7 => 18,
+                8 => 19,
+                9 => 20,
+                10 => 21,
+                11 => 23,
+                _ => 24,
+            };
+            csi_tilde_key(code, modifiers)
+        }
+        _ => return None,
+    };
+    Some(bytes)
 }
 
 fn main() -> Result<()> {
     Cli::parse();
+    let metrics = metrics::Metrics::from_env()?;
 
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -439,7 +449,7 @@ fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut app = App::new();
+    let mut app = App::new(metrics);
     set_mouse_capture(&mut terminal, app.mouse_capture_enabled)?;
     let result = run(&mut terminal, &mut app);
 
@@ -471,8 +481,10 @@ fn run<B: Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> Res
     let mut last_size = Rect::new(0, 0, ts.width, ts.height);
 
     loop {
+        let frame_started = Instant::now();
         app.read_pty_output();
         terminal.draw(|f| ui::draw(f, app))?;
+        app.record_frame(frame_started);
 
         if event::poll(Duration::from_millis(UI_POLL_MS))? {
             match event::read()? {
@@ -534,8 +546,7 @@ fn run<B: Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> Res
                                     app.zoomed = true;
                                     app.scroll_offset = 0;
                                     if let Some(pane) = app.panes.get_mut(app.selected) {
-                                        let (rows, cols) =
-                                            zoom_inner_size(size.height, size.width);
+                                        let (rows, cols) = zoom_inner_size(size.height, size.width);
                                         pane.resize(rows, cols);
                                     }
                                 }
@@ -543,15 +554,12 @@ fn run<B: Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> Res
                             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
                                 app.navigate(key.code);
                             }
-                            KeyCode::Enter => {
-                                if !app.panes.is_empty() {
-                                    app.zoomed = true;
-                                    app.scroll_offset = 0;
-                                    if let Some(pane) = app.panes.get_mut(app.selected) {
-                                        let (rows, cols) =
-                                            zoom_inner_size(size.height, size.width);
-                                        pane.resize(rows, cols);
-                                    }
+                            KeyCode::Enter if !app.panes.is_empty() => {
+                                app.zoomed = true;
+                                app.scroll_offset = 0;
+                                if let Some(pane) = app.panes.get_mut(app.selected) {
+                                    let (rows, cols) = zoom_inner_size(size.height, size.width);
+                                    pane.resize(rows, cols);
                                 }
                             }
                             _ => {}
@@ -647,5 +655,97 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_key, encode_xterm_mouse};
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Vec<u8> {
+        encode_key(code, modifiers).expect("key has an encoding")
+    }
+
+    #[test]
+    fn plain_and_control_chars() {
+        assert_eq!(key(KeyCode::Char('a'), KeyModifiers::NONE), b"a");
+        assert_eq!(key(KeyCode::Char('c'), KeyModifiers::CONTROL), [0x03]);
+        assert_eq!(key(KeyCode::Char('é'), KeyModifiers::NONE), "é".as_bytes());
+        assert_eq!(
+            key(KeyCode::Char('é'), KeyModifiers::CONTROL),
+            "é".as_bytes()
+        );
+    }
+
+    #[test]
+    fn alt_prefixes_escape() {
+        assert_eq!(key(KeyCode::Char('x'), KeyModifiers::ALT), b"\x1bx");
+        assert_eq!(key(KeyCode::Backspace, KeyModifiers::ALT), b"\x1b\x7f");
+        assert_eq!(
+            key(
+                KeyCode::Char('c'),
+                KeyModifiers::ALT | KeyModifiers::CONTROL
+            ),
+            b"\x1b\x03"
+        );
+    }
+
+    #[test]
+    fn enter_variants() {
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::NONE), b"\r");
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::SHIFT), b"\n");
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::ALT), b"\x1b\r");
+    }
+
+    #[test]
+    fn cursor_keys_with_modifiers() {
+        assert_eq!(key(KeyCode::Up, KeyModifiers::NONE), b"\x1b[A");
+        assert_eq!(key(KeyCode::Up, KeyModifiers::SHIFT), b"\x1b[1;2A");
+        assert_eq!(key(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(
+            key(
+                KeyCode::End,
+                KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL
+            ),
+            b"\x1b[1;8F"
+        );
+        assert_eq!(key(KeyCode::BackTab, KeyModifiers::SHIFT), b"\x1b[Z");
+    }
+
+    #[test]
+    fn tilde_and_function_keys() {
+        assert_eq!(key(KeyCode::PageUp, KeyModifiers::NONE), b"\x1b[5~");
+        assert_eq!(key(KeyCode::Delete, KeyModifiers::CONTROL), b"\x1b[3;5~");
+        assert_eq!(key(KeyCode::F(1), KeyModifiers::NONE), b"\x1bOP");
+        assert_eq!(key(KeyCode::F(4), KeyModifiers::SHIFT), b"\x1b[1;2S");
+        assert_eq!(key(KeyCode::F(5), KeyModifiers::NONE), b"\x1b[15~");
+        assert_eq!(key(KeyCode::F(12), KeyModifiers::ALT), b"\x1b[24;3~");
+    }
+
+    #[test]
+    fn unsupported_keys_have_no_encoding() {
+        assert_eq!(encode_key(KeyCode::F(13), KeyModifiers::NONE), None);
+        assert_eq!(encode_key(KeyCode::CapsLock, KeyModifiers::NONE), None);
+    }
+
+    #[test]
+    fn mouse_sgr_and_default_encodings() {
+        assert_eq!(
+            encode_xterm_mouse(vt100::MouseProtocolEncoding::Sgr, 0, 10, 5, false),
+            Some(b"\x1b[<0;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_xterm_mouse(vt100::MouseProtocolEncoding::Sgr, 3, 300, 2, true),
+            Some(b"\x1b[<3;300;2m".to_vec())
+        );
+        assert_eq!(
+            encode_xterm_mouse(vt100::MouseProtocolEncoding::Default, 0, 1, 1, false),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+        assert_eq!(
+            encode_xterm_mouse(vt100::MouseProtocolEncoding::Default, 0, 300, 1, false),
+            None
+        );
     }
 }
