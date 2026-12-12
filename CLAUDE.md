@@ -17,6 +17,8 @@ cargo test --release --test stress -- --ignored --test-threads=1      # stress g
 
 Stress knobs: `STRESS_SECS` (S1 duration, default 20), `STRESS_CYCLES` (S3 cycles, default 100), `STRESS_FLOOD_PANES` (S1 flooding panes, default 8), `STRESS_PROFILE=ci` (3x latency limits for shared CI runners). Set `TERMOIL_METRICS=<path>` to make termoil write `frame_us`, `echo_us` and `attention` lines to that file. Every release must pass the stress gate before it is tagged.
 
+Releases use cargo-dist. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds macOS and Linux (arm64, x86_64) archives, the shell installer and the Homebrew formula, and pushes the formula to `fantom845/homebrew-tap` with the `HOMEBREW_TAP_TOKEN` secret. `release.yml` is generated: change `dist-workspace.toml`, then run `dist generate`.
+
 ## Architecture
 
 termoil is a terminal multiplexer/dashboard for monitoring multiple AI coding agents. It spawns shell subprocesses via PTY, emulates their terminal output, and alerts when agents need user input.
