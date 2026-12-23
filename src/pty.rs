@@ -7,7 +7,7 @@ use nix::unistd::{close, dup2, execvp, fork, read, setsid, write as nix_write, F
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 
@@ -15,6 +15,7 @@ const PTY_READ_BUF_SIZE: usize = 16384;
 const PTY_QUEUE_CHUNKS: usize = 16;
 const PTY_TICK_BUDGET_BYTES: usize = 64 * 1024;
 const READER_WAKE_MS: i64 = 50;
+const READER_BACKLOG_WAKE_MS: i64 = 2;
 const MIN_PANE_SIZE: u16 = 2;
 
 pub struct Pane {
@@ -39,10 +40,29 @@ fn clamp_size(rows: u16, cols: u16) -> (u16, u16) {
 
 fn read_loop(fd: OwnedFd, tx: SyncSender<Vec<u8>>, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; PTY_READ_BUF_SIZE];
+    let mut pending = Vec::new();
     while !stop.load(Ordering::Relaxed) {
+        if !pending.is_empty() {
+            pending = match tx.try_send(std::mem::take(&mut pending)) {
+                Ok(()) => Vec::new(),
+                Err(TrySendError::Full(data)) if data.len() < PTY_TICK_BUDGET_BYTES => data,
+                Err(TrySendError::Full(data)) => {
+                    if tx.send(data).is_err() {
+                        return;
+                    }
+                    Vec::new()
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            };
+        }
         let mut readable = FdSet::new();
         readable.insert(fd.as_fd());
-        let mut timeout = TimeVal::milliseconds(READER_WAKE_MS);
+        let wake = if pending.is_empty() {
+            READER_WAKE_MS
+        } else {
+            READER_BACKLOG_WAKE_MS
+        };
+        let mut timeout = TimeVal::milliseconds(wake);
         match select(None, &mut readable, None, None, &mut timeout) {
             Ok(0) | Err(Errno::EINTR) => continue,
             Ok(_) => {}
@@ -50,14 +70,13 @@ fn read_loop(fd: OwnedFd, tx: SyncSender<Vec<u8>>, stop: Arc<AtomicBool>) {
         }
         match read(fd.as_raw_fd(), &mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                if tx.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
             Err(Errno::EINTR | Errno::EAGAIN) => {}
             Err(_) => break,
         }
+    }
+    if !pending.is_empty() {
+        let _ = tx.send(pending);
     }
 }
 
