@@ -15,6 +15,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use pty::Pane;
 use ratatui::prelude::*;
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const MAX_PANES: usize = 16;
@@ -119,6 +120,7 @@ pub struct App {
     prompts: Vec<Prompt>,
     last_click: Option<(usize, Instant)>,
     rename: Option<String>,
+    cwd: PathBuf,
     metrics: metrics::Metrics,
 }
 
@@ -136,6 +138,7 @@ impl App {
             prompts: Vec::new(),
             last_click: None,
             rename: None,
+            cwd: std::env::current_dir().unwrap_or_default(),
             metrics,
         }
     }
@@ -175,7 +178,7 @@ impl App {
     fn spawn_shell(&mut self, term_h: u16, term_w: u16) -> Result<()> {
         let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len() + 1);
         let (rows, cols) = sizes.last().copied().unwrap_or((24, 80));
-        let pane = Pane::spawn_shell(rows, cols)?;
+        let pane = Pane::spawn_shell(rows, cols, &self.cwd)?;
         self.panes.push(pane);
         self.attention.push(false);
         self.attention_since.push(None);
@@ -285,7 +288,8 @@ impl App {
         let idx = self.selected;
         let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len());
         let (rows, cols) = sizes.get(idx).copied().unwrap_or((24, 80));
-        match Pane::spawn_shell(rows, cols) {
+        let cwd = self.panes[idx].cwd.clone();
+        match Pane::spawn_shell(rows, cols, &cwd) {
             Ok(mut new_pane) => {
                 new_pane.name = self.panes[idx].name.take();
                 self.panes[idx].terminate();

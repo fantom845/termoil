@@ -74,14 +74,28 @@ impl Harness {
             std::env::temp_dir().join(format!("termoil-stress-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create stress dir");
-        Self::open(dir, rows, cols, record, None)
+        Self::open(dir.clone(), rows, cols, record, None, &dir)
     }
 
     fn another_client(&self, rows: u16, cols: u16) -> Self {
-        Self::open(self.dir.clone(), rows, cols, true, Some(self.server))
+        Self::open(
+            self.dir.clone(),
+            rows,
+            cols,
+            true,
+            Some(self.server),
+            &self.dir,
+        )
     }
 
-    fn open(dir: PathBuf, rows: u16, cols: u16, record: bool, server: Option<u32>) -> Self {
+    fn open(
+        dir: PathBuf,
+        rows: u16,
+        cols: u16,
+        record: bool,
+        server: Option<u32>,
+        cwd: &Path,
+    ) -> Self {
         let size = Winsize {
             ws_row: rows,
             ws_col: cols,
@@ -92,7 +106,8 @@ impl Harness {
         let slave = pty.slave;
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_termoil"));
-        cmd.env_clear()
+        cmd.current_dir(cwd)
+            .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &dir)
             .env("SHELL", "/bin/bash")
@@ -968,7 +983,7 @@ fn s6_persistence() {
         sleep_ms(100);
     }
 
-    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server));
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &dir);
     (h.panes, h.selected) = (2, 1);
     h.wait_screen("grid after reconnect", 3000, |s| {
         grid_visible(s) && s.contents().contains("keeper") && s.contents().contains(" 2 panes ")
@@ -979,9 +994,26 @@ fn s6_persistence() {
     sleep_ms(500);
     assert!(alive(server), "server stopped when its client was killed");
 
-    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server));
+    let work = dir.join("work");
+    fs::create_dir_all(&work).expect("create work dir");
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &work);
     (h.panes, h.selected) = (2, 1);
     h.wait_screen("grid after client crash", 3000, grid_visible);
+    h.spawn_panes(1);
+    let pane_pwd = dir.join("pane3-pwd");
+    h.run_in_pane(3, &format!("pwd -P > {}", pane_pwd.display()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&pane_pwd).unwrap_or_default().is_empty() {
+        assert!(Instant::now() < deadline, "pane 3 wrote no pwd");
+        sleep_ms(100);
+    }
+    assert_eq!(
+        fs::read_to_string(&pane_pwd).expect("pane 3 pwd").trim(),
+        fs::canonicalize(&work)
+            .expect("canonical work")
+            .to_string_lossy(),
+        "a new pane must start where termoil was opened"
+    );
     h.attach(2);
     h.wait_screen("pane 2 kept its output", 3000, |s| {
         !grid_visible(s) && s.contents().contains("persisted-42")
@@ -995,7 +1027,7 @@ fn s6_persistence() {
     h.wait_screen("detach", 3000, grid_visible);
 
     let mut second = h.another_client(rows, cols);
-    (second.panes, second.selected) = (2, 1);
+    (second.panes, second.selected) = (3, 1);
     second.wait_screen("second terminal shows the grid", 3000, grid_visible);
     let status = h.wait_exit("takeover");
     assert!(status.success(), "first client exit status: {status}");
@@ -1013,7 +1045,7 @@ fn s6_persistence() {
         .expect("run termoil kill");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && text.contains("Stopped termoil and 2 running panes."),
+        out.status.success() && text.contains("Stopped termoil and 3 running panes."),
         "termoil kill printed {text:?}"
     );
     let status = second.wait_exit("termoil kill");
@@ -1053,6 +1085,6 @@ fn s6_persistence() {
         !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("mode 700"),
         "socket in a shared directory was accepted"
     );
-    println!("S6 persistence ok: leave, client kill, takeover, nested guard, termoil kill");
+    println!("S6 persistence ok: leave, flag with no UI, client kill, new pane in client cwd, takeover, nested guard, termoil kill");
     let _ = fs::remove_dir_all(&dir);
 }

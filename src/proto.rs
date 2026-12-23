@@ -1,22 +1,25 @@
 use anyhow::{bail, Context, Result};
+use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 pub const SOCKET_ENV: &str = "TERMOIL_SOCKET";
-pub const PROTOCOL: &str = "1";
+pub const PROTOCOL: u16 = 1;
 pub const MAX_FRAME: usize = 4 << 20;
 const HEADER: usize = 5;
 
 #[derive(Debug, PartialEq)]
 pub enum ToServer {
     Hello {
-        protocol: String,
+        protocol: u16,
         rows: u16,
         cols: u16,
+        cwd: PathBuf,
     },
     Input(Vec<u8>),
     Resize {
@@ -58,9 +61,11 @@ impl ToServer {
                 protocol,
                 rows,
                 cols,
+                cwd,
             } => {
-                let mut payload = size_payload(*rows, *cols).to_vec();
-                payload.extend_from_slice(protocol.as_bytes());
+                let mut payload = protocol.to_be_bytes().to_vec();
+                payload.extend_from_slice(&size_payload(*rows, *cols));
+                payload.extend_from_slice(cwd.as_os_str().as_bytes());
                 frame(1, &payload)
             }
             ToServer::Input(bytes) => frame(2, bytes),
@@ -73,12 +78,15 @@ impl ToServer {
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad client frame");
         match tag {
             1 => {
-                let (rows, cols) = read_size(&payload).ok_or_else(bad)?;
-                let protocol = String::from_utf8(payload[4..].to_vec()).map_err(|_| bad())?;
+                let protocol = payload.get(..2).ok_or_else(bad)?;
+                let protocol = u16::from_be_bytes([protocol[0], protocol[1]]);
+                let (rows, cols) = read_size(&payload[2..]).ok_or_else(bad)?;
+                let cwd = PathBuf::from(OsString::from_vec(payload[6..].to_vec()));
                 Ok(ToServer::Hello {
                     protocol,
                     rows,
                     cols,
+                    cwd,
                 })
             }
             2 => Ok(ToServer::Input(payload)),
@@ -169,7 +177,7 @@ pub fn current_uid() -> u32 {
 pub fn socket_path() -> Result<PathBuf> {
     let path = match std::env::var_os(SOCKET_ENV) {
         Some(path) => PathBuf::from(path),
-        None => std::env::temp_dir()
+        None => Path::new("/tmp")
             .join(format!("termoil-{}", current_uid()))
             .join("default.sock"),
     };
@@ -230,14 +238,16 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::{FrameReader, ToClient, ToServer};
+    use std::path::PathBuf;
 
     #[test]
     fn client_frames_round_trip_byte_by_byte() {
         let messages = [
             ToServer::Hello {
-                protocol: "1".to_string(),
+                protocol: 1,
                 rows: 50,
                 cols: 211,
+                cwd: PathBuf::from("/work/répo"),
             },
             ToServer::Input(b"\x1b[A".to_vec()),
             ToServer::Resize { rows: 24, cols: 80 },
@@ -280,7 +290,7 @@ mod tests {
         reader.push(&[9, 0, 0, 0, 0]);
         assert!(reader.next_to_server().is_err());
         let mut reader = FrameReader::default();
-        reader.push(&[1, 0, 0, 0, 2, 0, 1]);
+        reader.push(&[1, 0, 0, 0, 3, 0, 1, 0]);
         assert!(reader.next_to_server().is_err());
     }
 }

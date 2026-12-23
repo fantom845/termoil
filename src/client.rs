@@ -36,9 +36,10 @@ pub fn run(socket: &Path) -> Result<String> {
     proto::send(
         &mut stream,
         &ToServer::Hello {
-            protocol: proto::PROTOCOL.to_string(),
+            protocol: proto::PROTOCOL,
             rows,
             cols,
+            cwd: std::env::current_dir().unwrap_or_default(),
         }
         .encode(),
     )?;

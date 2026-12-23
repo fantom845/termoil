@@ -305,7 +305,9 @@ impl Server {
                 protocol,
                 rows,
                 cols,
+                cwd,
             } if protocol == proto::PROTOCOL => {
+                self.app.cwd = cwd;
                 self.connect(stream, frames, rows, cols)?;
                 self.handle_messages()
             }

@@ -7,6 +7,7 @@ use nix::sys::time::{TimeVal, TimeValLike};
 use nix::unistd::{close, dup2, execvp, fork, read, setsid, write as nix_write, ForkResult, Pid};
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -110,6 +111,7 @@ pub struct Pane {
     output_generation: u64,
     branch: Option<String>,
     pub name: Option<String>,
+    pub cwd: PathBuf,
 }
 
 impl Drop for Pane {
@@ -183,7 +185,6 @@ fn process_name(pid: libc::pid_t) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
     let written = unsafe {
@@ -228,8 +229,9 @@ fn git_branch(dir: &Path) -> Option<String> {
 }
 
 impl Pane {
-    pub fn spawn_shell(rows: u16, cols: u16) -> Result<Self> {
+    pub fn spawn_shell(rows: u16, cols: u16, cwd: &Path) -> Result<Self> {
         let (rows, cols) = clamp_size(rows, cols);
+        let dir = CString::new(cwd.as_os_str().as_bytes())?;
         let pty = openpty(None, None)?;
         let slave_raw = pty.slave.as_raw_fd();
 
@@ -244,6 +246,7 @@ impl Pane {
         match unsafe { fork() }? {
             ForkResult::Child => {
                 drop(pty.master);
+                unsafe { libc::chdir(dir.as_ptr()) };
                 let _ = setsid();
                 unsafe { libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) };
 
@@ -288,6 +291,7 @@ impl Pane {
                     output_generation: 0,
                     branch: None,
                     name: None,
+                    cwd: cwd.to_path_buf(),
                 })
             }
         }
@@ -557,6 +561,7 @@ impl Pane {
             output_generation: 0,
             branch: None,
             name: None,
+            cwd: PathBuf::new(),
         }
     }
 }
