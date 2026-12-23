@@ -22,9 +22,9 @@
 - [x] Send desktop notifications through the real terminal when a pane needs input.
 - [x] Pane rename (`,`), git branch labels, up to 16 panes.
 - [x] Unit tests and stress gate for lifecycle, detection, attach fidelity and throughput.
+- [x] Background server owns the panes: `q` leaves, panes keep running, `termoil` reconnects, `QQ` or `termoil kill` stops everything.
 
 ## Priority Before New Features
-- [ ] Server/client split so panes keep running after the termoil UI quits or crashes (v0.3).
 - [ ] Add semantic prompt support (OSC 133 zones) for future jump-to-latest-prompt behavior in long sessions.
 - [ ] Make alert pulse speed configurable (default slower than current).
 

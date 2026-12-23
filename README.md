@@ -65,6 +65,12 @@ Press `n` to spawn a shell and run an agent in it. Press `Enter` (or the pane nu
 
 An attached pane gets the whole terminal. termoil passes its output and your input through unchanged, so scrolling, mouse selection, copy and paste, and key combinations work as they do in a plain terminal. When you attach, termoil clears the terminal's scrollback and replays the pane's last 1000 lines.
 
+Press `q` to leave termoil. Your panes keep running in the background. Run `termoil` again, in this or any other terminal, to return to them. If you open termoil in a second terminal, the first one closes. To stop termoil and every pane, press `Q` `Q` or run:
+
+```bash
+termoil kill
+```
+
 ## Keybindings
 
 ### Grid view
@@ -80,7 +86,8 @@ An attached pane gets the whole terminal. termoil passes its output and your inp
 | `a` | Dismiss the alert on the selected pane |
 | `x` `x` | Close the selected pane |
 | `r` `r` | Restart the selected pane |
-| `q` `q` | Quit (one `q` is enough when no pane runs) |
+| `q`, `Ctrl+C` | Leave termoil. Panes keep running |
+| `Q` `Q` | Stop termoil and every pane (one `Q` is enough when no pane runs) |
 
 ### Attached
 
@@ -106,7 +113,7 @@ Each pane title shows its number, its name (or the running program or terminal t
 
 termoil spawns real PTY shells with full terminal emulation (colors, cursor positioning, alternate screen). Claude Code, Codex, Aider, vim and other TUI apps work inside panes.
 
-Panes run as child processes of termoil. When termoil quits, they stop.
+A background termoil server owns the panes. The `termoil` command opens a view on it through a Unix socket in a private directory (`$TMPDIR/termoil-<uid>/`). The server stops when you stop it, or when you leave and no pane runs. Set `TERMOIL_SOCKET` to run a separate server.
 
 ## Layout
 

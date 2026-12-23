@@ -12,7 +12,7 @@ cargo build --release # release binary at target/release/termoil
 
 ```bash
 cargo test                                                             # unit tests
-cargo test --release --test stress -- --ignored --test-threads=1      # stress gate (S1 throughput, S3 churn, S4 detection, S5 attach)
+cargo test --release --test stress -- --ignored --test-threads=1      # stress gate (S1 throughput, S3 churn, S4 detection, S5 attach, S6 persistence)
 ```
 
 Stress knobs: `STRESS_SECS` (S1 duration, default 20), `STRESS_CYCLES` (S3 cycles, default 100), `STRESS_FLOOD_PANES` (S1 flooding panes, default 8), `STRESS_PROFILE=ci` (3x latency limits for shared CI runners). Set `TERMOIL_METRICS=<path>` to make termoil write `frame_us`, `echo_us` and `attention` lines to that file. Every release must pass the stress gate before it is tagged.
@@ -23,19 +23,34 @@ Releases use cargo-dist. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.
 
 termoil is a terminal multiplexer/dashboard for monitoring multiple AI coding agents. It spawns shell subprocesses via PTY, emulates their terminal output, and alerts when agents need user input.
 
+A background server (`termoil server`, started by the first `termoil`) owns the panes. `termoil` is a thin client: it puts the terminal in raw mode and relays bytes over a Unix socket. Panes keep running when the client leaves or dies.
+
 **Data flow:**
 ```
-Grid:      PTY read thread → mpsc channel → vt100 parser → ratatui frame buffer
-Attached:  PTY read thread → mpsc channel → raw bytes to the real terminal (and the vt100 parser)
-           stdin raw bytes → PTY master fd (Ctrl+Space detaches)
+Client:    stdin raw bytes → Input frames → server;  Output frames → stdout
+Grid:      PTY read thread → mpsc channel → vt100 parser → ratatui frame buffer → Output frames
+Attached:  PTY read thread → mpsc channel → raw bytes in Output frames (and the vt100 parser)
+           Input bytes → PTY master fd (Ctrl+Space detaches)
 Detection: byte scanner (BEL, OSC 9/99/777) + output streak (finished turns) + watchdog regex near cursor → attention flag
 ```
 
 ### src/main.rs
-Entry point. Owns `App`: panes, selection, attention flags, confirmations, rename buffer, tick counter. Runs the 16ms grid loop: `pump()` drains PTY output and computes attention, `notify()` sends an OSC 9 notification to the real terminal for newly flagged panes, then it draws and routes keys and mouse. `x`, `r` and `q` need a second press while panes run. Max 16 panes.
+Entry point and `App`: panes, selection, attention flags, confirmations, rename buffer, tick counter. `main()` runs the client (no subcommand), `termoil kill`, or the hidden `termoil server`. `pump()` drains PTY output and computes attention, `notify()` writes an OSC 9 notification for newly flagged panes, `handle_key()`/`handle_mouse()` return an `Action`. `q` leaves, `Q`, `x` and `r` need a second press while panes run. Max 16 panes. A client started inside a pane (`TERMOIL_PANE` set) refuses to run.
+
+### src/server.rs
+One loop per tick: `pump()`, then draw the grid with ratatui into an in-memory `Output` (`Viewport::Fixed` at the client's size, never a tty query) or mirror the attached pane, then send the bytes as Output frames. It polls the listener and the client socket with 4 ms (attached), 16 ms (grid) or 50 ms (no client) timeouts. Grid input goes through `InputParser`; attached input goes through `attach::split_input()`. One client at a time: a new client replaces the old one. It checks the peer uid on every connection, removes a stale socket, refuses a second server, and exits when no client is connected and no pane runs.
+
+### src/client.rs
+`run()` connects (or starts the server with `setsid`, stderr to `<socket>.log`), sends Hello, enables raw mode, and relays: one thread reads stdin and sends Input and Resize frames, the main thread writes Output frames to stdout until Exit or EOF. Two threads, so a client that sends a large paste never deadlocks with a server that sends output. `kill()` sends Kill.
+
+### src/proto.rs
+Frames `[tag u8][len u32 BE][payload]`, at most 4 MiB. Socket path from `TERMOIL_SOCKET`, else `$TMPDIR/termoil-<uid>/default.sock`; the directory must be owned by the user, not a symlink, mode 700. `peer_uid()` uses `getpeereid` (macOS) or `SO_PEERCRED` (Linux).
+
+### src/input.rs
+Parses raw client bytes into keys, SGR mouse events and bracketed pastes for the grid. Keeps partial sequences across reads; a lone Esc is emitted when no more input arrives.
 
 ### src/attach.rs
-Native attach. Leaves the alternate screen, clears the screen and scrollback, writes the pane's `replay()` inside synchronized output, then forwards stdin bytes to the pane and pane bytes to stdout until a detach sequence (`\x00` or its kitty/xterm encodings) arrives or the pane exits. All other panes keep draining while attached. On detach it writes `RESET` (input modes off) and re-enters the grid.
+Attach sequences. `ENTER` clears the screen and scrollback before the pane's `replay()` inside synchronized output; `RESET` turns off input modes on detach and on client exit. `split_input()` finds the detach sequence (`\x00` or its kitty/xterm encodings) and keeps the bytes after it for the grid.
 
 ### src/pty.rs
 `Pane` wraps a forked child with a PTY master fd. A reader thread owns a dup of the master fd, waits with `select()` (50 ms timeout, checks a stop flag set in `Drop`) and sends chunks through a bounded `sync_channel` (16 chunks). When the queue is full, the reader keeps reading and joins data into one pending chunk of up to 64 KB before it blocks. `read_available()` processes at most 64 KB per pane per tick, feeds the scanner and the parser, answers DSR (`\x1b[6n`) when not attached, and tracks the output streak: 2 s of output followed by 1.5 s of quiet sets the `finished` signal. `replay()` rebuilds screen, scrollback and input modes (kitty keyboard, modifyOtherKeys, focus reporting, cursor style) for attach. `refresh_branch()` reads the git branch of the foreground process's working directory. Pane sizes are clamped to at least 2x2.
@@ -56,6 +71,7 @@ Regex patterns for prompts (`[y/n]`, `(yes/no`, `password:`, `Allow?`, `do you w
 
 - **PTY via nix/libc, not portable-pty** - portable-pty conflicted with crossterm's raw mode. Direct `fork()`+`openpty()` gives full control.
 - **vt100 crate for terminal emulation** - handles cursor positioning, colors, scrollback. Raw string appending produced garbled output.
+- **Server and thin client** - panes must outlive the UI, like tmux sessions. The server renders the grid itself, so the client is a byte relay and the protocol stays small. Hello carries a protocol number, not the package version, so an upgraded client still opens an older server.
 - **Native attach instead of an emulated zoom** - the attached pane writes straight to the real terminal, so scrollback, selection, mouse, paste and key protocols behave as in a plain terminal. The vt100 parser still follows along so the grid and `replay()` stay current.
 - **Default termios on the PTY slave (ECHO on)** - like every terminal emulator. Turning ECHO off hid typed input in bash/readline and in canonical-mode prompts (`read`, Python `input()`). Apps that query the cursor do so in raw mode, so DSR replies are not echoed.
 - **Reader thread owns a dup of the master fd and never blocks in `read()` during `close()`** - on macOS, `close()` of a PTY master blocks while another thread is in `read()` on it, which hung termoil on quit in an unkillable state.
@@ -68,5 +84,5 @@ Regex patterns for prompts (`[y/n]`, `(yes/no`, `password:`, `Allow?`, `do you w
 
 ## Keybindings
 
-Grid view: `n` spawn, `Enter`/`1-9`/double-click attach, arrows/hjkl/Tab select, `,` rename, `]`/`[` cycle attention queue, `a` dismiss, `xx` close, `rr` restart, `qq` quit.
+Grid view: `n` spawn, `Enter`/`1-9`/double-click attach, arrows/hjkl/Tab select, `,` rename, `]`/`[` cycle attention queue, `a` dismiss, `xx` close, `rr` restart, `q` leave (panes keep running), `QQ` stop everything. `termoil kill` also stops everything.
 Attached: `Ctrl+Space` detach. All other input passes through to the pane.
