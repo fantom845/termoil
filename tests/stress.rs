@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,6 +54,7 @@ struct Harness {
     child: Child,
     master: File,
     dir: PathBuf,
+    server: u32,
     panes: usize,
     selected: usize,
     recorder: Option<Arc<Mutex<Recorder>>>,
@@ -73,7 +74,14 @@ impl Harness {
             std::env::temp_dir().join(format!("termoil-stress-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create stress dir");
+        Self::open(dir, rows, cols, record, None)
+    }
 
+    fn another_client(&self, rows: u16, cols: u16) -> Self {
+        Self::open(self.dir.clone(), rows, cols, true, Some(self.server))
+    }
+
+    fn open(dir: PathBuf, rows: u16, cols: u16, record: bool, server: Option<u32>) -> Self {
         let size = Winsize {
             ws_row: rows,
             ws_col: cols,
@@ -94,6 +102,7 @@ impl Harness {
             .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
             .env("RUST_BACKTRACE", "1")
             .env("TERMOIL_METRICS", dir.join("metrics.txt"))
+            .env("TERMOIL_SOCKET", socket_path(&dir))
             .stdin(Stdio::from(slave.try_clone().expect("dup slave")))
             .stdout(Stdio::from(slave.try_clone().expect("dup slave")))
             .stderr(Stdio::from(slave));
@@ -135,10 +144,12 @@ impl Harness {
         });
 
         sleep_ms(500);
+        let server = server.unwrap_or_else(|| wait_for_server(child.id()));
         Self {
             child,
             master,
             dir,
+            server,
             panes: 0,
             selected: 0,
             recorder,
@@ -197,8 +208,8 @@ impl Harness {
         self.selected = target;
     }
 
-    fn pid(&self) -> u32 {
-        self.child.id()
+    fn server(&self) -> u32 {
+        self.server
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -254,27 +265,70 @@ impl Harness {
         }
     }
 
-    fn quit(mut self) -> Metrics {
-        self.send(b"q");
-        sleep_ms(100);
-        if self.child.try_wait().expect("try_wait").is_none() {
-            self.send(b"q");
-        }
+    fn wait_exit(&mut self, context: &str) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = self.child.try_wait().expect("try_wait") {
-                assert!(status.success(), "termoil exit status: {status}");
-                break;
+                return status;
             }
             if Instant::now() > deadline {
                 let _ = self.child.kill();
-                panic!("termoil did not quit within 10 s");
+                panic!("termoil did not exit within 10 s after {context}");
             }
             sleep_ms(50);
         }
+    }
+
+    fn leave(mut self) -> String {
+        let before = self.raw_len();
+        self.send(b"q");
+        let status = self.wait_exit("q");
+        assert!(status.success(), "termoil exit status after q: {status}");
+        sleep_ms(300);
+        self.raw_since(before)
+    }
+
+    fn quit(mut self) -> Metrics {
+        self.send(b"QQ");
+        let status = self.wait_exit("QQ");
+        assert!(status.success(), "termoil exit status: {status}");
+        wait_gone(self.server, "server after QQ");
         let metrics = Metrics::read(&self.dir.join("metrics.txt"));
         let _ = fs::remove_dir_all(&self.dir);
         metrics
+    }
+}
+
+fn socket_path(dir: &Path) -> PathBuf {
+    dir.join("sock").join("termoil.sock")
+}
+
+fn alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+fn wait_gone(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "{what} (pid {pid}) still runs");
+        sleep_ms(50);
+    }
+}
+
+fn wait_for_server(client: u32) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(info) = children_of(client)
+            .into_iter()
+            .find(|c| c.command.ends_with(" server"))
+        {
+            return info.pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "client {client} started no server"
+        );
+        sleep_ms(50);
     }
 }
 
@@ -437,7 +491,7 @@ fn s1_throughput() {
         h.assert_alive("grid flood");
         sleep_ms(500);
     }
-    let rss_mid = rss_kb(h.pid());
+    let rss_mid = rss_kb(h.server());
 
     h.attach(9);
     sleep_ms(200);
@@ -449,9 +503,9 @@ fn s1_throughput() {
     h.send(CTRL_SPACE);
     sleep_ms(200);
     h.assert_alive("typing under load");
-    let rss_end = rss_kb(h.pid());
+    let rss_end = rss_kb(h.server());
 
-    let pid = h.pid();
+    let pid = h.server();
     let dir_name = h.dir.display().to_string();
     let metrics = h.quit();
     let leftovers = lingering(&[marker, &dir_name], Duration::from_secs(5));
@@ -498,7 +552,7 @@ fn s3_churn() {
     h.spawn_panes(9);
     sleep_ms(1000);
 
-    let pid = h.pid();
+    let pid = h.server();
     let baseline_fds = open_fd_count(pid);
     let baseline_children = children_of(pid).len();
     assert_eq!(baseline_children, 9, "expected 9 shells at start");
@@ -849,4 +903,156 @@ fn s5_focus_events() {
     h.send(CTRL_SPACE);
     h.assert_alive("focus events");
     h.quit();
+}
+
+fn read_count(path: &Path) -> u64 {
+    for _ in 0..50 {
+        if let Some(n) = fs::read_to_string(path)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
+            return n;
+        }
+        sleep_ms(10);
+    }
+    panic!("no count in {}", path.display());
+}
+
+#[test]
+#[ignore]
+fn s6_persistence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (rows, cols) = (40, 120);
+    let bin = env!("CARGO_BIN_EXE_termoil");
+    let mut h = Harness::recording("s6", rows, cols);
+    h.spawn_panes(2);
+    h.wait_screen("grid", 3000, grid_visible);
+    let count = h.dir.join("count");
+    h.run_in_pane(
+        1,
+        &format!(
+            "i=0; while :; do i=$((i+1)); echo $i > {}; sleep 0.05; done",
+            count.display()
+        ),
+    );
+    h.run_in_pane(2, "sleep 2; printf '\\033]9;done while away\\033\\\\'");
+    h.send(b",keeper\r");
+    h.wait_screen("renamed", 3000, |s| s.contents().contains("keeper"));
+
+    let server = h.server();
+    let dir = h.dir.clone();
+    let message = h.leave();
+    assert!(
+        message.contains("termoil keeps 2 panes running"),
+        "leave message: {message:?}"
+    );
+    assert!(alive(server), "server stopped when the UI left");
+    let before = read_count(&count);
+    sleep_ms(1000);
+    let after = read_count(&count);
+    assert!(
+        after > before,
+        "pane 1 stopped with no UI open: {before} -> {after}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(dir.join("metrics.txt"))
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l.starts_with("attention 1 "))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "pane 2 was not flagged with no UI open"
+        );
+        sleep_ms(100);
+    }
+
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server));
+    (h.panes, h.selected) = (2, 1);
+    h.wait_screen("grid after reconnect", 3000, |s| {
+        grid_visible(s) && s.contents().contains("keeper") && s.contents().contains(" 2 panes ")
+    });
+    h.run_in_pane(2, "echo persisted-$((6*7))");
+    h.child.kill().expect("kill client");
+    let _ = h.child.wait();
+    sleep_ms(500);
+    assert!(alive(server), "server stopped when its client was killed");
+
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server));
+    (h.panes, h.selected) = (2, 1);
+    h.wait_screen("grid after client crash", 3000, grid_visible);
+    h.attach(2);
+    h.wait_screen("pane 2 kept its output", 3000, |s| {
+        !grid_visible(s) && s.contents().contains("persisted-42")
+    });
+    h.send(format!("{bin}; echo nested-exit-$?\r").as_bytes());
+    h.wait_screen("nested termoil refused", 3000, |s| {
+        s.contents().contains("termoil already runs this pane")
+            && s.contents().contains("nested-exit-1")
+    });
+    h.send(CTRL_SPACE);
+    h.wait_screen("detach", 3000, grid_visible);
+
+    let mut second = h.another_client(rows, cols);
+    (second.panes, second.selected) = (2, 1);
+    second.wait_screen("second terminal shows the grid", 3000, grid_visible);
+    let status = h.wait_exit("takeover");
+    assert!(status.success(), "first client exit status: {status}");
+    sleep_ms(300);
+    assert!(
+        h.raw_since(0)
+            .contains("termoil was opened in another terminal."),
+        "first client got no takeover message"
+    );
+
+    let out = Command::new(bin)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .output()
+        .expect("run termoil kill");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("Stopped termoil and 2 running panes."),
+        "termoil kill printed {text:?}"
+    );
+    let status = second.wait_exit("termoil kill");
+    assert!(status.success(), "second client exit status: {status}");
+    sleep_ms(300);
+    assert!(
+        second
+            .raw_since(0)
+            .contains("termoil was stopped by termoil kill."),
+        "second client got no kill message"
+    );
+    wait_gone(server, "server after termoil kill");
+    let last = read_count(&count);
+    sleep_ms(500);
+    assert_eq!(read_count(&count), last, "pane 1 runs after termoil kill");
+    assert!(!socket_path(&dir).exists(), "socket left behind");
+
+    let out = Command::new(bin)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .output()
+        .expect("run termoil kill again");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("termoil is not running."),
+        "second kill"
+    );
+
+    let open_dir = dir.join("open");
+    fs::create_dir_all(&open_dir).expect("create open dir");
+    fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let out = Command::new(bin)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", open_dir.join("s.sock"))
+        .output()
+        .expect("run termoil kill with an open dir");
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("mode 700"),
+        "socket in a shared directory was accepted"
+    );
+    println!("S6 persistence ok: leave, client kill, takeover, nested guard, termoil kill");
+    let _ = fs::remove_dir_all(&dir);
 }
