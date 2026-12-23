@@ -17,20 +17,18 @@
 - [x] Add zoom-mode subtle alert when other panes need attention.
 - [x] Replace hard blink with smooth pulse animation for attention borders.
 - [x] Improve zoom key forwarding for modified keys (`Shift+Enter`, modified arrows/home/end/page keys, function keys).
+- [x] Replace emulated zoom with native attach: raw passthrough, scrollback and input-mode replay (kitty keyboard, modifyOtherKeys, focus, cursor style) inside synchronized output.
+- [x] Detect agent bell and OSC 9/99/777 notifications, and finished turns from output streaks.
+- [x] Send desktop notifications through the real terminal when a pane needs input.
+- [x] Pane rename (`,`), git branch labels, up to 16 panes.
+- [x] Unit tests and stress gate for lifecycle, detection, attach fidelity and throughput.
 
 ## Priority Before New Features
-- [ ] Parse/track xterm `modifyOtherKeys` and `formatOtherKeys` modes.
-- [ ] Add kitty keyboard protocol negotiation/reporting so modified keys match native terminal behavior.
-- [ ] Add startup/replay fast-path to avoid rendering the full top-to-bottom replay in real time.
-- [ ] Add frame coalescing/throttling during high-volume replay so UI jumps to useful state faster.
-- [ ] Investigate synchronized updates (DECSET 2026) support to commit large repaint bursts atomically when apps emit it.
+- [ ] Server/client split so panes keep running after the termoil UI quits or crashes (v0.3).
 - [ ] Add semantic prompt support (OSC 133 zones) for future jump-to-latest-prompt behavior in long sessions.
 - [ ] Make alert pulse speed configurable (default slower than current).
-- [ ] Add optional non-intrusive zoom-mode indicator/badge placement options.
 
 ## Backlog (After Priority)
-- [ ] Pane rename support.
 - [ ] Spawn with command/preset support.
 - [ ] `config.toml` for keybinds and watchdog patterns.
-- [ ] Optional desktop/bell/webhook notifications.
-- [ ] Basic tests for lifecycle, queue navigation, resize/cursor invariants.
+- [ ] Optional webhook notifications.

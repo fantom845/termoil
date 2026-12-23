@@ -1,6 +1,6 @@
 [package]
 name = "termoil"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Less friction for your multi-agent workflow"
 license = "MIT"
