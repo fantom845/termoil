@@ -21,7 +21,7 @@ const ALERT_DIM: Color = Color::Rgb(80, 30, 30);
 const ALERT_CYCLE_TICKS: u64 = 90;
 const BRANCH: Color = Color::Rgb(200, 160, 255);
 const BRANCH_MAX: usize = 24;
-const HINTS: &str = "Enter attach · 1-9 attach pane · Ctrl+Space detach · n new · , rename · x close · r restart · ] next waiting · a dismiss · q quit";
+const HINTS: &str = "Enter attach · 1-9 attach pane · Ctrl+Space detach · n new · , rename · x close · r restart · ] next waiting · a dismiss · q leave · Q stop";
 
 fn mix_channel(a: u8, b: u8, t: f32) -> u8 {
     let t = t.clamp(0.0, 1.0);
@@ -183,8 +183,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     } else if let Some(what) = app.pending_confirm() {
         let n = app.selected + 1;
         let text = match what {
-            Confirm::Quit => format!(
-                " Press q again to quit. This stops {} running pane{}. ",
+            Confirm::Stop => format!(
+                " Press Q again to stop termoil. This stops {} running pane{}. ",
                 app.live_pane_count(),
                 if app.live_pane_count() == 1 { "" } else { "s" }
             ),

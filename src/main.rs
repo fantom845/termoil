@@ -1,26 +1,22 @@
 mod attach;
+mod client;
+mod input;
 mod metrics;
+mod proto;
 mod pty;
 mod scan;
+mod server;
 mod ui;
 mod watchdog;
 
-use anyhow::Result;
-use clap::Parser;
-use crossterm::{
-    event::{
-        self, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
-        KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pty::Pane;
 use ratatui::prelude::*;
-use std::io;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
-const UI_POLL_MS: u64 = 16;
 const MAX_PANES: usize = 16;
 const NAME_MAX: usize = 40;
 const BRANCH_REFRESH_TICKS: u64 = 60;
@@ -34,7 +30,18 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
     version,
     about = "Less friction for your multi-agent workflow"
 )]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Stop termoil and every pane it runs
+    Kill,
+    #[command(hide = true)]
+    Server,
+}
 
 fn xterm_modifier_param(modifiers: KeyModifiers) -> u8 {
     let mut param = 1;
@@ -81,7 +88,7 @@ fn csi_tilde_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Confirm {
-    Quit,
+    Stop,
     Close,
     Restart,
 }
@@ -95,7 +102,8 @@ enum Prompt {
 
 enum Action {
     None,
-    Quit,
+    Leave,
+    Stop,
     Attach(usize),
 }
 
@@ -228,11 +236,11 @@ impl App {
         newly
     }
 
-    fn notify(&self, newly: &[usize], bell: bool) {
+    fn notify(&self, newly: &[usize], bell: bool, out: &mut impl Write) {
         if newly.is_empty() {
             return;
         }
-        let mut out = String::new();
+        let mut text = String::new();
         for &i in newly {
             let pane = &self.panes[i];
             let reason = pane
@@ -240,16 +248,16 @@ impl App {
                 .filter(|s| *s != "bell" && !s.is_empty())
                 .map(|s| format!(": {s}"))
                 .unwrap_or_default();
-            out.push_str(&format!(
+            text.push_str(&format!(
                 "\x1b]9;termoil: pane {} ({}) needs input{reason}\x1b\\",
                 i + 1,
                 pane.display_name()
             ));
         }
         if bell {
-            out.push('\x07');
+            text.push('\x07');
         }
-        attach::write_stdout(out.as_bytes());
+        let _ = out.write_all(text.as_bytes());
     }
 
     fn resize_all_to_grid(&mut self, term_h: u16, term_w: u16) {
@@ -381,17 +389,15 @@ impl App {
             return Action::None;
         }
         match key.code {
-            KeyCode::Char('q') => {
-                if self.live_pane_count() == 0 || confirmed(Confirm::Quit) {
-                    return Action::Quit;
-                }
-                self.confirm = Some((Confirm::Quit, Instant::now()));
-            }
+            KeyCode::Char('q') => return Action::Leave,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.live_pane_count() == 0 || confirmed(Confirm::Quit) {
-                    return Action::Quit;
+                return Action::Leave;
+            }
+            KeyCode::Char('Q') => {
+                if self.live_pane_count() == 0 || confirmed(Confirm::Stop) {
+                    return Action::Stop;
                 }
-                self.confirm = Some((Confirm::Quit, Instant::now()));
+                self.confirm = Some((Confirm::Stop, Instant::now()));
             }
             KeyCode::Char('n') => {
                 if self.panes.len() >= MAX_PANES {
@@ -556,81 +562,28 @@ fn encode_key(key: KeyCode, modifiers: KeyModifiers) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn restore_terminal() {
-    let _ = disable_raw_mode();
-    attach::write_stdout(attach::RESET);
-    let _ = execute!(
-        io::stdout(),
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        crossterm::cursor::Show
-    );
-}
-
 fn main() -> Result<()> {
-    Cli::parse();
-    let metrics = metrics::Metrics::from_env()?;
-
-    let original_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        restore_terminal();
-        original_hook(panic_info);
-    }));
-
-    enable_raw_mode()?;
-    execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let mut app = App::new(metrics);
-    let result = run(&mut terminal, &mut app);
-    restore_terminal();
-    result
-}
-
-fn run<B: Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> {
-    loop {
-        let frame_started = Instant::now();
-        let newly = app.pump(None, &mut |_| {});
-        terminal.draw(|f| ui::draw(f, app))?;
-        app.record_frame(frame_started);
-        app.notify(&newly, false);
-
-        if !event::poll(Duration::from_millis(UI_POLL_MS))? {
-            continue;
+    let cli = Cli::parse();
+    let socket = proto::socket_path()?;
+    let message = match cli.command {
+        Some(Command::Server) => return server::run(&socket),
+        Some(Command::Kill) => client::kill(&socket)?,
+        None => {
+            if std::env::var_os(pty::PANE_ENV).is_some() {
+                bail!("termoil already runs this pane. Press Ctrl+Space to go back to it.");
+            }
+            let original_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |panic_info| {
+                client::restore_terminal();
+                original_hook(panic_info);
+            }));
+            client::run(&socket)?
         }
-        let size = terminal.size()?;
-        let action = match event::read()? {
-            Event::Resize(w, h) => {
-                app.resize_all_to_grid(h, w);
-                Action::None
-            }
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                app.handle_key(key, size.height, size.width)
-            }
-            Event::Mouse(mouse) => app.handle_mouse(mouse, size.height, size.width),
-            Event::Paste(text) => {
-                app.paste(&text);
-                Action::None
-            }
-            _ => Action::None,
-        };
-        match action {
-            Action::None => {}
-            Action::Quit => return Ok(()),
-            Action::Attach(idx) => {
-                if let attach::End::InputClosed = attach::run(terminal, app, idx)? {
-                    return Ok(());
-                }
-            }
-        }
+    };
+    if !message.is_empty() {
+        println!("{message}");
     }
+    Ok(())
 }
 
 #[cfg(test)]

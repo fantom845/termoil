@@ -27,6 +27,7 @@ const WORKING_WINDOW: Duration = Duration::from_millis(1500);
 const TURN_MIN: Duration = Duration::from_secs(2);
 const PROMPT_SETTLE: Duration = Duration::from_millis(500);
 pub const FINISHED: &str = "finished";
+pub const PANE_ENV: &str = "TERMOIL_PANE";
 
 pub type Mirror<'a> = &'a mut dyn FnMut(&[u8]);
 
@@ -257,6 +258,8 @@ impl Pane {
                 let shell_c = CString::new(shell.as_str()).unwrap();
                 let term = CString::new("TERM=xterm-256color").unwrap();
                 unsafe { libc::putenv(term.into_raw()) };
+                let nested = CString::new(format!("{PANE_ENV}=1")).unwrap();
+                unsafe { libc::putenv(nested.into_raw()) };
 
                 let _ = execvp(&shell_c, &[&shell_c]);
                 std::process::exit(1);
