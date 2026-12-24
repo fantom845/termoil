@@ -166,6 +166,9 @@ impl App {
                 self.attention_since[i] = None;
                 continue;
             }
+            if !pane.quiet() {
+                continue;
+            }
             let raw_attention = self
                 .watchdog
                 .needs_attention(&pane.cursor_line(), &pane.lines_near_cursor());

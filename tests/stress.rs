@@ -468,7 +468,7 @@ fn s4_detection() {
     }
     let decoy_answered = h.write_script(
         "decoy_answered.sh",
-        "sleep 2\nprintf 'Do you want to proceed? [y/n] y\\n'\n",
+        "sleep 2\nprintf 'Do you want to proceed? [y/n] y\\n'\nsleep 0.2\n",
     );
     h.run_in_pane(5, &format!("bash {}", decoy_answered.display()));
     let decoy_output = h.write_script(

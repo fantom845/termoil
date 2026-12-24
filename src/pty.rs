@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const PTY_READ_BUF_SIZE: usize = 16384;
 const PTY_QUEUE_CHUNKS: usize = 16;
@@ -17,6 +18,7 @@ const PTY_TICK_BUDGET_BYTES: usize = 64 * 1024;
 const READER_WAKE_MS: i64 = 50;
 const READER_BACKLOG_WAKE_MS: i64 = 2;
 const MIN_PANE_SIZE: u16 = 2;
+const PROMPT_SETTLE: Duration = Duration::from_millis(500);
 
 pub struct Pane {
     parser: vt100::Parser,
@@ -26,6 +28,7 @@ pub struct Pane {
     pub child_pid: Pid,
     dsr_tail: Vec<u8>,
     output_generation: u64,
+    last_output: Option<Instant>,
 }
 
 impl Drop for Pane {
@@ -132,6 +135,7 @@ impl Pane {
                     child_pid: child,
                     dsr_tail: Vec::new(),
                     output_generation: 0,
+                    last_output: None,
                 })
             }
         }
@@ -148,6 +152,9 @@ impl Pane {
             self.output_generation = self.output_generation.wrapping_add(1);
             dsr_count += scan_dsr(&mut self.dsr_tail, &data);
             self.parser.process(&data);
+        }
+        if processed > 0 {
+            self.last_output = Some(Instant::now());
         }
         for _ in 0..dsr_count {
             let (row, col) = self.parser.screen().cursor_position();
@@ -229,6 +236,11 @@ impl Pane {
 
     pub fn output_generation(&self) -> u64 {
         self.output_generation
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.last_output
+            .is_none_or(|at| at.elapsed() >= PROMPT_SETTLE)
     }
 
     pub fn terminate(&self) {
