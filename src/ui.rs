@@ -4,18 +4,41 @@ use ratatui::{
     style::Modifier,
     widgets::{Block, Borders, Paragraph},
 };
+use std::f32::consts::TAU;
 
-const LOGO: &str = r#" _____                             ___________
-  __  /___________________ ____________(_)__  /
- _  __/  _ \_  ___/_  __ `__ \  __ \_  /__  /
-/ /_ /  __/  /   _  / / / / / /_/ /  / _  /
-\__/ \___//_/    /_/ /_/ /_/\____//_/  /_/"#;
+const LOGO: &str = r#"    .----.
+   / OIL \
+  |      |
+   '----'"#;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CYAN: Color = Color::Rgb(80, 210, 255);
 const BG: Color = Color::Rgb(20, 15, 30);
 const STATUS_BG: Color = Color::Rgb(14, 11, 24);
 const DIM: Color = Color::Rgb(50, 45, 70);
 const ALERT: Color = Color::Rgb(255, 80, 80);
 const ALERT_DIM: Color = Color::Rgb(80, 30, 30);
+const ALERT_CYCLE_TICKS: u64 = 90;
+
+fn mix_channel(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    ((a as f32) + ((b as f32) - (a as f32)) * t).round() as u8
+}
+
+fn blend_rgb(from: Color, to: Color, t: f32) -> Color {
+    match (from, to) {
+        (Color::Rgb(fr, fg, fb), Color::Rgb(tr, tg, tb)) => Color::Rgb(
+            mix_channel(fr, tr, t),
+            mix_channel(fg, tg, t),
+            mix_channel(fb, tb, t),
+        ),
+        _ => to,
+    }
+}
+
+fn attention_pulse(tick: u64) -> f32 {
+    let phase = (tick % ALERT_CYCLE_TICKS) as f32 / ALERT_CYCLE_TICKS as f32;
+    0.5 - 0.5 * (TAU * phase).cos()
+}
 
 pub fn grid_dimensions(count: usize) -> (usize, usize) {
     match count {
@@ -184,6 +207,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         format!("{}/{}", app.selected + 1, app.panes.len())
     };
     let queue = app.attention_queue();
+    let other_attention = if app.zoomed {
+        queue.iter().filter(|&&idx| idx != app.selected).count()
+    } else {
+        queue.len()
+    };
     let next = queue
         .first()
         .map(|idx| (idx + 1).to_string())
@@ -194,10 +222,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         "off"
     };
     let text = format!(
-        " mode:{} pane:{} attention:{} next:{} mouse:{} | n:new x:close r:restart 1-9:open [ ]:queue a:ack Enter:zoom Ctrl+Space:back F2:mouse q:quit ",
+        " mode:{} pane:{} attention:{} other:{} next:{} mouse:{} | n:new x:close r:restart 1-9:open [ ]:queue a:ack Enter:zoom Ctrl+Space:back F2:mouse q:quit ",
         mode,
         pane,
         queue.len(),
+        other_attention,
         next,
         mouse
     );
@@ -216,7 +245,8 @@ fn draw_grid(frame: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(CYAN))
         .style(Style::default().bg(BG));
 
-    let logo = Paragraph::new(LOGO)
+    let header_logo = format!("{LOGO}\ntermoil v{VERSION}");
+    let logo = Paragraph::new(header_logo)
         .style(Style::default().fg(CYAN))
         .alignment(Alignment::Center)
         .block(header_block);
@@ -241,24 +271,16 @@ fn draw_grid(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let pane_areas = compute_pane_areas(chunks[1], app.panes.len());
+    let pulse = attention_pulse(app.tick);
 
     for (i, pane) in app.panes.iter().enumerate() {
         let is_selected = i == app.selected;
         let needs_attention = app.attention.get(i).copied().unwrap_or(false);
-        let blink_on = (app.tick / 5) % 2 == 0;
 
         let border_color = if needs_attention && is_selected {
-            if blink_on {
-                ALERT
-            } else {
-                CYAN
-            }
+            blend_rgb(CYAN, ALERT, 0.2 + 0.8 * pulse)
         } else if needs_attention {
-            if blink_on {
-                ALERT
-            } else {
-                ALERT_DIM
-            }
+            blend_rgb(ALERT_DIM, ALERT, pulse)
         } else if is_selected {
             CYAN
         } else {
@@ -289,14 +311,28 @@ fn draw_zoomed(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         "mouse:off"
     };
+    let waiting_elsewhere = app
+        .attention_queue()
+        .into_iter()
+        .filter(|idx| *idx != app.selected)
+        .count();
 
-    let title = format!(
-        " shell {} (Ctrl+Space exit | F2 {} ) ",
-        app.selected + 1,
-        mouse_mode
-    );
+    let mut title_spans = vec![Span::styled(
+        format!(
+            " shell {} (Ctrl+Space exit | F2 {} ) ",
+            app.selected + 1,
+            mouse_mode
+        ),
+        Style::default().fg(CYAN),
+    )];
+    if waiting_elsewhere > 0 {
+        title_spans.push(Span::styled(
+            format!(" | {} other pane(s) need input ", waiting_elsewhere),
+            Style::default().fg(ALERT),
+        ));
+    }
     let block = Block::default()
-        .title(Line::from(title).style(Style::default().fg(CYAN)))
+        .title(Line::from(title_spans))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(CYAN))
         .style(Style::default().bg(BG));
@@ -310,5 +346,52 @@ fn draw_zoomed(frame: &mut Frame, app: &App, area: Rect) {
         let cx = inner.x + col.min(inner.width - 1);
         let cy = inner.y + row.min(inner.height - 1);
         frame.set_cursor_position((cx, cy));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_pane_areas, grid_dimensions};
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn grid_dimensions_for_each_count() {
+        let expected = [
+            (1, (1, 1)),
+            (2, (1, 2)),
+            (3, (2, 2)),
+            (4, (2, 2)),
+            (5, (2, 3)),
+            (6, (2, 3)),
+            (7, (3, 3)),
+            (8, (3, 3)),
+            (9, (3, 3)),
+        ];
+        for (count, dims) in expected {
+            assert_eq!(grid_dimensions(count), dims, "count {count}");
+        }
+    }
+
+    #[test]
+    fn pane_areas_fit_and_do_not_overlap() {
+        let area = Rect::new(0, 7, 211, 50);
+        for count in 1..=9 {
+            let areas = compute_pane_areas(area, count);
+            assert_eq!(areas.len(), count);
+            for (i, a) in areas.iter().enumerate() {
+                assert!(a.width > 0 && a.height > 0, "count {count} pane {i} empty");
+                assert_eq!(a.intersection(area), *a, "count {count} pane {i} outside");
+                for b in &areas[i + 1..] {
+                    assert!(!a.intersects(*b), "count {count} panes overlap");
+                }
+            }
+            let total: u32 = areas.iter().map(|a| a.area()).sum();
+            assert_eq!(total, area.area(), "count {count} leaves gaps");
+        }
+    }
+
+    #[test]
+    fn no_panes_no_areas() {
+        assert!(compute_pane_areas(Rect::new(0, 0, 80, 24), 0).is_empty());
     }
 }

@@ -1,32 +1,94 @@
 use anyhow::Result;
-use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use nix::errno::Errno;
 use nix::pty::openpty;
-use nix::sys::termios::{self, SetArg};
+use nix::sys::select::{select, FdSet};
+use nix::sys::time::{TimeVal, TimeValLike};
 use nix::unistd::{close, dup2, execvp, fork, read, setsid, write as nix_write, ForkResult, Pid};
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const PTY_READ_BUF_SIZE: usize = 16384;
-const PTY_IDLE_SLEEP_MS: u64 = 5;
+const PTY_QUEUE_CHUNKS: usize = 16;
+const PTY_TICK_BUDGET_BYTES: usize = 64 * 1024;
+const READER_WAKE_MS: i64 = 50;
+const READER_BACKLOG_WAKE_MS: i64 = 2;
+const MIN_PANE_SIZE: u16 = 2;
+const PROMPT_SETTLE: Duration = Duration::from_millis(500);
 
 pub struct Pane {
     parser: vt100::Parser,
     master: OwnedFd,
     rx: Receiver<Vec<u8>>,
+    reader_stop: Arc<AtomicBool>,
     pub child_pid: Pid,
     dsr_tail: Vec<u8>,
     output_generation: u64,
+    last_output: Option<Instant>,
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.reader_stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn clamp_size(rows: u16, cols: u16) -> (u16, u16) {
+    (rows.max(MIN_PANE_SIZE), cols.max(MIN_PANE_SIZE))
+}
+
+fn read_loop(fd: OwnedFd, tx: SyncSender<Vec<u8>>, stop: Arc<AtomicBool>) {
+    let mut buf = [0u8; PTY_READ_BUF_SIZE];
+    let mut pending = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        if !pending.is_empty() {
+            pending = match tx.try_send(std::mem::take(&mut pending)) {
+                Ok(()) => Vec::new(),
+                Err(TrySendError::Full(data)) if data.len() < PTY_TICK_BUDGET_BYTES => data,
+                Err(TrySendError::Full(data)) => {
+                    if tx.send(data).is_err() {
+                        return;
+                    }
+                    Vec::new()
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            };
+        }
+        let mut readable = FdSet::new();
+        readable.insert(fd.as_fd());
+        let wake = if pending.is_empty() {
+            READER_WAKE_MS
+        } else {
+            READER_BACKLOG_WAKE_MS
+        };
+        let mut timeout = TimeVal::milliseconds(wake);
+        match select(None, &mut readable, None, None, &mut timeout) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        match read(fd.as_raw_fd(), &mut buf) {
+            Ok(0) => break,
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Err(Errno::EINTR | Errno::EAGAIN) => {}
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        let _ = tx.send(pending);
+    }
 }
 
 impl Pane {
     pub fn spawn_shell(rows: u16, cols: u16) -> Result<Self> {
+        let (rows, cols) = clamp_size(rows, cols);
         let pty = openpty(None, None)?;
-        let master_raw = pty.master.as_raw_fd();
         let slave_raw = pty.slave.as_raw_fd();
 
-        // Set terminal size on the slave
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -57,45 +119,23 @@ impl Pane {
                 std::process::exit(1);
             }
             ForkResult::Parent { child } => {
-                // Disable echo on slave before dropping so DSR responses aren't echoed
-                if let Ok(mut attrs) = termios::tcgetattr(&pty.slave) {
-                    attrs.local_flags.remove(termios::LocalFlags::ECHO);
-                    let _ = termios::tcsetattr(&pty.slave, SetArg::TCSANOW, &attrs);
-                }
                 drop(pty.slave);
 
-                let flags = fcntl(master_raw, FcntlArg::F_GETFL)?;
-                let mut new_flags = OFlag::from_bits_truncate(flags);
-                new_flags.insert(OFlag::O_NONBLOCK);
-                fcntl(master_raw, FcntlArg::F_SETFL(new_flags))?;
-
-                let (tx, rx) = mpsc::channel();
-
-                thread::spawn(move || {
-                    let mut buf = [0u8; PTY_READ_BUF_SIZE];
-                    loop {
-                        match read(master_raw, &mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if tx.send(buf[..n].to_vec()).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(nix::errno::Errno::EAGAIN) => {
-                                thread::sleep(std::time::Duration::from_millis(PTY_IDLE_SLEEP_MS));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                });
+                let (tx, rx) = mpsc::sync_channel(PTY_QUEUE_CHUNKS);
+                let reader_fd = pty.master.try_clone()?;
+                let reader_stop = Arc::new(AtomicBool::new(false));
+                let stop = Arc::clone(&reader_stop);
+                thread::spawn(move || read_loop(reader_fd, tx, stop));
 
                 Ok(Self {
                     parser: vt100::Parser::new(rows, cols, 1000),
                     master: pty.master,
                     rx,
+                    reader_stop,
                     child_pid: child,
                     dsr_tail: Vec::new(),
                     output_generation: 0,
+                    last_output: None,
                 })
             }
         }
@@ -103,37 +143,24 @@ impl Pane {
 
     pub fn read_available(&mut self) {
         let mut dsr_count = 0u32;
-        loop {
-            match self.rx.try_recv() {
-                Ok(data) => {
-                    self.output_generation = self.output_generation.wrapping_add(1);
-
-                    // Check for DSR across chunk boundary
-                    let mut check = std::mem::take(&mut self.dsr_tail);
-                    check.extend_from_slice(&data);
-                    for window in check.windows(4) {
-                        if window == b"\x1b[6n" {
-                            dsr_count += 1;
-                        }
-                    }
-                    let tail_start = check.len().saturating_sub(3);
-                    self.dsr_tail = check[tail_start..].to_vec();
-
-                    self.parser.process(&data);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
+        let mut processed = 0;
+        while processed < PTY_TICK_BUDGET_BYTES {
+            let Ok(data) = self.rx.try_recv() else {
+                break;
+            };
+            processed += data.len();
+            self.output_generation = self.output_generation.wrapping_add(1);
+            dsr_count += scan_dsr(&mut self.dsr_tail, &data);
+            self.parser.process(&data);
+        }
+        if processed > 0 {
+            self.last_output = Some(Instant::now());
         }
         for _ in 0..dsr_count {
             let (row, col) = self.parser.screen().cursor_position();
             let resp = format!("\x1b[{};{}R", row + 1, col + 1);
             let _ = self.write_bytes(resp.as_bytes());
         }
-
-        // Reap zombie child
-        use nix::sys::wait::{waitpid, WaitPidFlag};
-        let _ = waitpid(self.child_pid, Some(WaitPidFlag::WNOHANG));
     }
 
     pub fn screen_contents(&self) -> String {
@@ -184,8 +211,6 @@ impl Pane {
             return String::new();
         }
 
-        // `cursor_row` is based on terminal rows; `contents.lines()` omits some trailing empty rows.
-        // Clamp to the available slice bounds to avoid out-of-range panics.
         let clamped_row = cursor_row.min(lines.len().saturating_sub(1));
         let start = clamped_row.saturating_sub(5);
         let end = clamped_row + 1;
@@ -193,6 +218,7 @@ impl Pane {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
+        let (rows, cols) = clamp_size(rows, cols);
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -212,9 +238,72 @@ impl Pane {
         self.output_generation
     }
 
+    pub fn quiet(&self) -> bool {
+        self.last_output
+            .is_none_or(|at| at.elapsed() >= PROMPT_SETTLE)
+    }
+
     pub fn terminate(&self) {
         unsafe {
             libc::kill(self.child_pid.as_raw(), libc::SIGHUP);
         }
+    }
+}
+
+pub fn reap_exited_children() {
+    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+    while let Ok(status) = waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+        if status == WaitStatus::StillAlive {
+            break;
+        }
+    }
+}
+
+fn scan_dsr(tail: &mut Vec<u8>, data: &[u8]) -> u32 {
+    let mut check = std::mem::take(tail);
+    check.extend_from_slice(data);
+    let count = check.windows(4).filter(|w| *w == b"\x1b[6n").count() as u32;
+    let tail_start = check.len().saturating_sub(3);
+    *tail = check[tail_start..].to_vec();
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_dsr;
+
+    fn scan_chunks(chunks: &[&[u8]]) -> u32 {
+        let mut tail = Vec::new();
+        chunks.iter().map(|chunk| scan_dsr(&mut tail, chunk)).sum()
+    }
+
+    #[test]
+    fn dsr_in_one_chunk() {
+        assert_eq!(scan_chunks(&[b"abc\x1b[6ndef"]), 1);
+    }
+
+    #[test]
+    fn dsr_split_at_every_position() {
+        let seq = b"xx\x1b[6nyy";
+        for split in 1..seq.len() {
+            let (a, b) = seq.split_at(split);
+            assert_eq!(scan_chunks(&[a, b]), 1, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn dsr_split_across_one_byte_chunks() {
+        let chunks: Vec<&[u8]> = b"\x1b[6n".chunks(1).collect();
+        assert_eq!(scan_chunks(&chunks), 1);
+    }
+
+    #[test]
+    fn two_dsr_requests_count_twice() {
+        assert_eq!(scan_chunks(&[b"\x1b[6n\x1b[", b"6n"]), 2);
+    }
+
+    #[test]
+    fn similar_sequences_do_not_count() {
+        assert_eq!(scan_chunks(&[b"\x1b[5n\x1b[6m\x1b[?6n"]), 0);
     }
 }
