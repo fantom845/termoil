@@ -1,4 +1,7 @@
-use crate::{pty::Pane, App};
+use crate::{
+    pty::{Activity, Pane},
+    App, Confirm,
+};
 use ratatui::{
     prelude::*,
     style::Modifier,
@@ -6,18 +9,19 @@ use ratatui::{
 };
 use std::f32::consts::TAU;
 
-const LOGO: &str = r#"    .----.
-   / OIL \
-  |      |
-   '----'"#;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CYAN: Color = Color::Rgb(80, 210, 255);
 const BG: Color = Color::Rgb(20, 15, 30);
-const STATUS_BG: Color = Color::Rgb(14, 11, 24);
+const BAR_BG: Color = Color::Rgb(14, 11, 24);
 const DIM: Color = Color::Rgb(50, 45, 70);
+const MUTED: Color = Color::Rgb(130, 125, 150);
+const WORKING: Color = Color::Rgb(120, 220, 140);
 const ALERT: Color = Color::Rgb(255, 80, 80);
 const ALERT_DIM: Color = Color::Rgb(80, 30, 30);
 const ALERT_CYCLE_TICKS: u64 = 90;
+const BRANCH: Color = Color::Rgb(200, 160, 255);
+const BRANCH_MAX: usize = 24;
+const HINTS: &str = "Enter attach · 1-9 attach pane · Ctrl+Space detach · n new · , rename · x close · r restart · ] next waiting · a dismiss · q quit";
 
 fn mix_channel(a: u8, b: u8, t: f32) -> u8 {
     let t = t.clamp(0.0, 1.0);
@@ -40,14 +44,28 @@ fn attention_pulse(tick: u64) -> f32 {
     0.5 - 0.5 * (TAU * phase).cos()
 }
 
-pub fn grid_dimensions(count: usize) -> (usize, usize) {
-    match count {
-        0 | 1 => (1, 1),
-        2 => (1, 2),
-        3 | 4 => (2, 2),
-        5 | 6 => (2, 3),
-        _ => (3, 3),
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
     }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub fn grid_dimensions(count: usize) -> (usize, usize) {
+    let count = count.max(1);
+    let cols = count.isqrt() + usize::from(count.isqrt().pow(2) < count);
+    (count.div_ceil(cols), cols)
+}
+
+pub fn panes_region(area: Rect) -> Rect {
+    Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(2),
+    )
 }
 
 pub fn compute_pane_areas(area: Rect, count: usize) -> Vec<Rect> {
@@ -92,18 +110,219 @@ pub fn compute_pane_areas(area: Rect, count: usize) -> Vec<Rect> {
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
-        .split(area);
-
-    if app.zoomed && !app.panes.is_empty() {
-        draw_zoomed(frame, app, chunks[0]);
-    } else {
-        draw_grid(frame, app, chunks[0]);
+    frame.render_widget(Block::default().style(Style::default().bg(BG)), area);
+    if area.height == 0 {
+        return;
     }
+    draw_header(frame, app, Rect::new(area.x, area.y, area.width, 1));
+    let region = panes_region(area);
+    if app.panes.is_empty() {
+        draw_empty(frame, region);
+    } else {
+        draw_panes(frame, app, region);
+    }
+    if area.height >= 2 {
+        draw_footer(
+            frame,
+            app,
+            Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        );
+    }
+}
 
-    draw_status(frame, app, chunks[1]);
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let queue = app.attention_queue();
+    let mut spans = vec![
+        Span::styled(
+            " termoil ",
+            Style::default()
+                .fg(BAR_BG)
+                .bg(CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" v{VERSION} "), Style::default().fg(MUTED)),
+        Span::styled(
+            format!(
+                " {} pane{} ",
+                app.panes.len(),
+                if app.panes.len() == 1 { "" } else { "s" }
+            ),
+            Style::default().fg(CYAN),
+        ),
+    ];
+    if let Some(next) = queue.first() {
+        spans.push(Span::styled(
+            format!(" {} waiting · next: {} ", queue.len(), next + 1),
+            Style::default().fg(ALERT).add_modifier(Modifier::BOLD),
+        ));
+    } else if !app.panes.is_empty() {
+        spans.push(Span::styled(
+            " no pane is waiting ",
+            Style::default().fg(MUTED),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(BAR_BG)),
+        area,
+    );
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let line = if let Some(buffer) = app.renaming() {
+        Line::from(vec![
+            Span::styled(
+                format!(" Name for pane {}: ", app.selected + 1),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{buffer}▏"), Style::default().fg(Color::White)),
+            Span::styled(
+                "  Enter saves · Esc cancels · empty name clears ",
+                Style::default().fg(MUTED),
+            ),
+        ])
+    } else if let Some(what) = app.pending_confirm() {
+        let n = app.selected + 1;
+        let text = match what {
+            Confirm::Quit => format!(
+                " Press q again to quit. This stops {} running pane{}. ",
+                app.live_pane_count(),
+                if app.live_pane_count() == 1 { "" } else { "s" }
+            ),
+            Confirm::Close => {
+                format!(" Press x again to close pane {n} and stop what runs in it. ")
+            }
+            Confirm::Restart => {
+                format!(" Press r again to restart pane {n} and stop what runs in it. ")
+            }
+        };
+        Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(BAR_BG)
+                .bg(ALERT)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(message) = app.message() {
+        Line::from(Span::styled(
+            format!(" {message} "),
+            Style::default().fg(CYAN),
+        ))
+    } else {
+        Line::from(Span::styled(
+            format!(" {HINTS} "),
+            Style::default().fg(MUTED),
+        ))
+    };
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(BAR_BG)),
+        area,
+    );
+}
+
+fn draw_empty(frame: &mut Frame, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DIM))
+        .style(Style::default().bg(BG));
+    let text = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "No panes yet",
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press n to start a shell, then run an agent in it.",
+            Style::default().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            "Press Enter to attach to a pane. Press Ctrl+Space to come back.",
+            Style::default().fg(MUTED),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(text)
+            .alignment(Alignment::Center)
+            .block(block),
+        area,
+    );
+}
+
+fn draw_panes(frame: &mut Frame, app: &App, area: Rect) {
+    let pane_areas = compute_pane_areas(area, app.panes.len());
+    let pulse = attention_pulse(app.tick);
+
+    for (i, pane) in app.panes.iter().enumerate() {
+        let pane_area = pane_areas[i];
+        let is_selected = i == app.selected;
+        let waiting = app.attention.get(i).copied().unwrap_or(false);
+
+        let border_color = if waiting && is_selected {
+            blend_rgb(CYAN, ALERT, 0.2 + 0.8 * pulse)
+        } else if waiting {
+            blend_rgb(ALERT_DIM, ALERT, pulse)
+        } else if is_selected {
+            CYAN
+        } else {
+            DIM
+        };
+
+        let (state, state_color) = if waiting {
+            let reason = pane
+                .signal()
+                .filter(|s| *s != "bell" && !s.is_empty())
+                .map(|s| format!("waiting: {s}"))
+                .unwrap_or_else(|| "waiting".to_string());
+            (reason, ALERT)
+        } else {
+            match pane.activity() {
+                Activity::Working => ("working".to_string(), WORKING),
+                Activity::Idle => ("idle".to_string(), MUTED),
+                Activity::Exited(code) => (format!("exited {code} · r restarts"), MUTED),
+            }
+        };
+        let width = usize::from(pane_area.width.saturating_sub(4));
+        let state = truncate(&state, width / 2);
+        let free = width.saturating_sub(state.chars().count() + 6);
+        let branch = pane
+            .branch()
+            .map(|b| truncate(b, BRANCH_MAX.min(free / 2)))
+            .unwrap_or_default();
+        let label_width = free.saturating_sub(branch.chars().count() + 1);
+        let label = truncate(&pane.display_name(), label_width);
+        let title_style = if is_selected {
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+
+        let block = Block::default()
+            .title(Line::from(vec![
+                Span::styled(format!(" {} ", i + 1), title_style),
+                Span::styled(format!("{label} "), title_style),
+                Span::styled(
+                    if branch.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{branch} ")
+                    },
+                    Style::default().fg(BRANCH),
+                ),
+            ]))
+            .title(
+                Line::from(Span::styled(
+                    format!(" {state} "),
+                    Style::default().fg(state_color),
+                ))
+                .right_aligned(),
+            )
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(BG));
+
+        frame.render_widget(block, pane_area);
+        render_pane_cells(frame, pane, pane_area);
+    }
 }
 
 fn pane_inner_area(area: Rect) -> Rect {
@@ -195,163 +414,9 @@ fn render_pane_cells(frame: &mut Frame, pane: &Pane, area: Rect) {
     }
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-
-    let mode = if app.zoomed { "zoom" } else { "grid" };
-    let pane = if app.panes.is_empty() {
-        "-/-".to_string()
-    } else {
-        format!("{}/{}", app.selected + 1, app.panes.len())
-    };
-    let queue = app.attention_queue();
-    let other_attention = if app.zoomed {
-        queue.iter().filter(|&&idx| idx != app.selected).count()
-    } else {
-        queue.len()
-    };
-    let next = queue
-        .first()
-        .map(|idx| (idx + 1).to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let mouse = if app.mouse_capture_enabled {
-        "on"
-    } else {
-        "off"
-    };
-    let text = format!(
-        " mode:{} pane:{} attention:{} other:{} next:{} mouse:{} | n:new x:close r:restart 1-9:open [ ]:queue a:ack Enter:zoom Ctrl+Space:back F2:mouse q:quit ",
-        mode,
-        pane,
-        queue.len(),
-        other_attention,
-        next,
-        mouse
-    );
-    let status = Paragraph::new(text).style(Style::default().fg(CYAN).bg(STATUS_BG));
-    frame.render_widget(status, area);
-}
-
-fn draw_grid(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(0)])
-        .split(area);
-
-    let header_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(CYAN))
-        .style(Style::default().bg(BG));
-
-    let header_logo = format!("{LOGO}\ntermoil v{VERSION}");
-    let logo = Paragraph::new(header_logo)
-        .style(Style::default().fg(CYAN))
-        .alignment(Alignment::Center)
-        .block(header_block);
-
-    frame.render_widget(logo, chunks[0]);
-
-    if app.panes.is_empty() {
-        let empty_block = Block::default()
-            .title(" No panes - press 'n' to spawn a shell ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(DIM))
-            .style(Style::default().bg(BG));
-
-        let hint =
-            Paragraph::new("n: new shell  |  1-9: open  |  x: close  |  r: restart  |  q: quit")
-                .style(Style::default().fg(Color::DarkGray))
-                .alignment(Alignment::Center)
-                .block(empty_block);
-
-        frame.render_widget(hint, chunks[1]);
-        return;
-    }
-
-    let pane_areas = compute_pane_areas(chunks[1], app.panes.len());
-    let pulse = attention_pulse(app.tick);
-
-    for (i, pane) in app.panes.iter().enumerate() {
-        let is_selected = i == app.selected;
-        let needs_attention = app.attention.get(i).copied().unwrap_or(false);
-
-        let border_color = if needs_attention && is_selected {
-            blend_rgb(CYAN, ALERT, 0.2 + 0.8 * pulse)
-        } else if needs_attention {
-            blend_rgb(ALERT_DIM, ALERT, pulse)
-        } else if is_selected {
-            CYAN
-        } else {
-            DIM
-        };
-
-        let title = if needs_attention {
-            format!(" shell {} [!] ", i + 1)
-        } else {
-            format!(" shell {} ", i + 1)
-        };
-
-        let block = Block::default()
-            .title(Line::from(title).style(Style::default().fg(CYAN)))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color))
-            .style(Style::default().bg(BG));
-
-        frame.render_widget(block, pane_areas[i]);
-        render_pane_cells(frame, pane, pane_areas[i]);
-    }
-}
-
-fn draw_zoomed(frame: &mut Frame, app: &App, area: Rect) {
-    let pane = &app.panes[app.selected];
-    let mouse_mode = if app.mouse_capture_enabled {
-        "mouse:on"
-    } else {
-        "mouse:off"
-    };
-    let waiting_elsewhere = app
-        .attention_queue()
-        .into_iter()
-        .filter(|idx| *idx != app.selected)
-        .count();
-
-    let mut title_spans = vec![Span::styled(
-        format!(
-            " shell {} (Ctrl+Space exit | F2 {} ) ",
-            app.selected + 1,
-            mouse_mode
-        ),
-        Style::default().fg(CYAN),
-    )];
-    if waiting_elsewhere > 0 {
-        title_spans.push(Span::styled(
-            format!(" | {} other pane(s) need input ", waiting_elsewhere),
-            Style::default().fg(ALERT),
-        ));
-    }
-    let block = Block::default()
-        .title(Line::from(title_spans))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(CYAN))
-        .style(Style::default().bg(BG));
-
-    frame.render_widget(block, area);
-    render_pane_cells(frame, pane, area);
-
-    let (row, col) = pane.cursor_position();
-    let inner = pane_inner_area(area);
-    if !pane.hide_cursor() && inner.width > 0 && inner.height > 0 {
-        let cx = inner.x + col.min(inner.width - 1);
-        let cy = inner.y + row.min(inner.height - 1);
-        frame.set_cursor_position((cx, cy));
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{compute_pane_areas, grid_dimensions};
+    use super::{compute_pane_areas, grid_dimensions, panes_region, truncate};
     use ratatui::layout::Rect;
 
     #[test]
@@ -366,6 +431,10 @@ mod tests {
             (7, (3, 3)),
             (8, (3, 3)),
             (9, (3, 3)),
+            (10, (3, 4)),
+            (12, (3, 4)),
+            (13, (4, 4)),
+            (16, (4, 4)),
         ];
         for (count, dims) in expected {
             assert_eq!(grid_dimensions(count), dims, "count {count}");
@@ -374,7 +443,8 @@ mod tests {
 
     #[test]
     fn pane_areas_fit_and_do_not_overlap() {
-        let area = Rect::new(0, 7, 211, 50);
+        let area = panes_region(Rect::new(0, 0, 211, 52));
+        assert_eq!(area, Rect::new(0, 1, 211, 50));
         for count in 1..=9 {
             let areas = compute_pane_areas(area, count);
             assert_eq!(areas.len(), count);
@@ -393,5 +463,12 @@ mod tests {
     #[test]
     fn no_panes_no_areas() {
         assert!(compute_pane_areas(Rect::new(0, 0, 80, 24), 0).is_empty());
+    }
+
+    #[test]
+    fn truncate_adds_ellipsis() {
+        assert_eq!(truncate("claude", 10), "claude");
+        assert_eq!(truncate("claude code session", 8), "claude …");
+        assert_eq!(truncate("✳ Fix the flaky test", 5), "✳ Fi…");
     }
 }

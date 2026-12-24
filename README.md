@@ -61,7 +61,9 @@ cargo build --release
 termoil
 ```
 
-Press `n` to spawn shells. Run your agents inside them.
+Press `n` to spawn a shell and run an agent in it. Press `Enter` (or the pane number, or double-click) to attach to a pane. Press `Ctrl+Space` to come back to the grid.
+
+An attached pane gets the whole terminal. termoil passes its output and your input through unchanged, so scrolling, mouse selection, copy and paste, and key combinations work as they do in a plain terminal. When you attach, termoil clears the terminal's scrollback and replays the pane's last 1000 lines.
 
 ## Keybindings
 
@@ -69,37 +71,50 @@ Press `n` to spawn shells. Run your agents inside them.
 
 | Key | Action |
 |-----|--------|
-| `n` | Spawn a new shell (max 9) |
-| Arrow keys | Navigate between panes |
-| `1`-`9` | Open pane by number |
-| `Enter` | Zoom into selected pane |
-| `x` | Close selected pane |
-| `r` | Restart selected pane |
-| `]` / `[` | Jump next/previous pane needing attention |
-| `a` | Acknowledge attention on selected pane |
-| `q` | Quit |
+| `n` | Spawn a new shell (max 16) |
+| `Enter`, double-click | Attach to the selected pane |
+| `1`-`9` | Attach to pane 1-9 |
+| Arrow keys, `h` `j` `k` `l`, `Tab` | Select a pane |
+| `,` | Name the selected pane (an empty name clears it) |
+| `]` / `[` | Select the next/previous pane that needs you |
+| `a` | Dismiss the alert on the selected pane |
+| `x` `x` | Close the selected pane |
+| `r` `r` | Restart the selected pane |
+| `q` `q` | Quit (one `q` is enough when no pane runs) |
 
-### Zoomed view
+### Attached
 
 | Key | Action |
 |-----|--------|
-| `Ctrl+Space` | Exit zoom, return to grid |
-| `F2` | Toggle mouse capture on/off |
-| Everything else | Passes through to the shell |
+| `Ctrl+Space` | Detach, return to the grid |
+| Everything else | Goes to the pane |
 
 ## How it works
 
-When an agent asks for permission -- `[Y/n]`, `Allow?`, `Do you want to proceed?` -- the pane border blinks red. Navigate to it, zoom in, respond, zoom out.
+termoil marks a pane red when it needs you, and sends a desktop notification through your terminal. It uses three signals:
 
-termoil spawns real PTY shells with full terminal emulation (colors, cursor positioning, mouse support). TUI apps like Claude Code and Codex work correctly inside panes.
+1. **Agent notifications.** A terminal bell or an OSC 9, 99 or 777 notification from the pane. termoil shows the notification text in the pane title.
+2. **Finished turns.** A pane that printed output for 2 s or more and then stops for 1.5 s is marked `finished`. Agents draw a spinner while they work, so this catches the end of a turn even when the agent runs without permission prompts.
+3. **Prompts and menus.** `[y/n]`, `Allow?`, `Do you want to`, `password:`, menu hints such as `Enter to select` or `Esc to cancel`, and numbered choices such as `❯ 1. Yes` near the cursor. termoil checks only after the pane has been quiet for 0.5 s, so streaming text does not trigger it. A shell prompt on the cursor line cancels the match.
+
+To get notification text from your agents:
+
+- Claude Code sends notifications by default when termoil runs in iTerm2, Ghostty or Kitty. In other terminals, set `"preferredNotifChannel": "terminal_bell"` in `~/.claude/settings.json`.
+- Codex: in `~/.codex/config.toml`, under `[tui]`, set `notifications = true` and `notification_method = "osc9"`. termoil reports panes you are not attached to as unfocused, so Codex sends their alerts.
+
+Each pane title shows its number, its name (or the running program or terminal title), the git branch of the program's working directory, and its state: `working`, `idle`, `waiting`, or `exited`.
+
+termoil spawns real PTY shells with full terminal emulation (colors, cursor positioning, alternate screen). Claude Code, Codex, Aider, vim and other TUI apps work inside panes.
+
+Panes run as child processes of termoil. When termoil quits, they stop.
 
 ## Layout
 
 Panes arrange automatically based on count:
 
 ```
-1: full        2: side-by-side     3-4: 2x2
-5-6: 2x3       7-9: 3x3
+1: full        2: side-by-side     3-4: 2x2      5-6: 2x3
+7-9: 3x3       10-12: 3x4          13-16: 4x4
 ```
 
 ## Requirements

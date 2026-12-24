@@ -36,11 +36,14 @@ impl Metrics {
         self.line(format_args!("attention {pane} {unix_ms}"));
     }
 
-    pub fn frame(&mut self, elapsed: Duration, generation_of: impl Fn(usize) -> Option<u64>) {
+    pub fn frame(&mut self, elapsed: Duration) {
+        self.line(format_args!("frame_us {}", elapsed.as_micros()));
+    }
+
+    pub fn poll_echo(&mut self, generation_of: impl Fn(usize) -> Option<u64>) {
         if self.out.is_none() {
             return;
         }
-        self.line(format_args!("frame_us {}", elapsed.as_micros()));
         if let Some((pane, generation, sent)) = self.pending_echo {
             match generation_of(pane) {
                 Some(current) if current != generation => {
