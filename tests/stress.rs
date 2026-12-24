@@ -594,7 +594,7 @@ const DETECT_CASES: [DetectCase; 14] = [
         extra_ms: 1500,
     },
     DetectCase {
-        script: "sleep 2\nprintf 'Do you want to proceed? [y/n] y\\n'\n",
+        script: "sleep 2\nprintf 'Do you want to proceed? [y/n] y\\n'\nsleep 0.2\n",
         flagged: false,
         extra_ms: 0,
     },
