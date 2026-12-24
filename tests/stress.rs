@@ -74,6 +74,7 @@ impl Harness {
             std::env::temp_dir().join(format!("termoil-stress-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create stress dir");
+        fs::write(dir.join(".inputrc"), "set enable-bracketed-paste off\n").expect("write inputrc");
         Self::open(dir.clone(), rows, cols, record, None, &dir)
     }
 
