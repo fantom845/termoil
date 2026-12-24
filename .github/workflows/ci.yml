@@ -32,6 +32,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+        include:
+          - flood_panes: "8"
+          - os: macos-15-intel
+            flood_panes: "4"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -43,4 +47,5 @@ jobs:
           STRESS_PROFILE: ci
           STRESS_SECS: "10"
           STRESS_CYCLES: "50"
+          STRESS_FLOOD_PANES: ${{ matrix.flood_panes }}
         run: cargo test --release --test stress -- --ignored --test-threads=1 --nocapture
