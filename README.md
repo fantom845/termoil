@@ -32,12 +32,17 @@ One dashboard. All your agents. It blinks red when one needs you. That's it.
 
 ## Install
 
-**Homebrew (macOS)**
+**Shell installer (macOS, Linux)**
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/fantom845/termoil/releases/latest/download/termoil-installer.sh | sh
+```
+
+**Homebrew (macOS, Linux)**
 ```bash
 brew install fantom845/tap/termoil
 ```
 
-**Cargo (any platform)**
+**Cargo (macOS, Linux)**
 ```bash
 cargo install termoil
 ```
@@ -100,7 +105,7 @@ Panes arrange automatically based on count:
 ## Requirements
 
 - macOS or Linux
-- Rust toolchain (for building)
+- Rust toolchain (only for `cargo install` or building from source)
 
 ## License
 
