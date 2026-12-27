@@ -8,7 +8,6 @@ use nix::sys::time::{TimeVal, TimeValLike};
 use nix::unistd::{read, write as nix_write, Pid};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -206,7 +205,9 @@ fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
         return None;
     }
     let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
+    Some(PathBuf::from(
+        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path.to_bytes()),
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
