@@ -71,6 +71,39 @@ Press `q` to leave termoil. Your panes keep running in the background. Run `term
 termoil kill
 ```
 
+When termoil stops (`termoil kill`, a reboot, a crash), it saves its panes. The next `termoil` asks to restore them. Each pane comes back in its directory with its name, and each Claude Code or Codex agent resumes its conversation (`claude -r <session>`, `codex resume <session>`).
+
+### Agent hooks
+
+Run this once:
+
+```bash
+termoil setup
+```
+
+It adds hooks to `~/.claude/settings.json` and `~/.codex/hooks.json` that tell termoil when an agent needs permission, asks a question, finishes or fails. It shows the change and asks before it writes, keeps a backup next to each file, follows symlinked dotfiles, and leaves your other hooks alone. The hooks do nothing outside termoil. Codex runs new hooks only after you trust them: run `/hooks` in Codex once. `termoil setup --uninstall` removes them.
+
+### Commands
+
+| Command | Action |
+|---------|--------|
+| `termoil status` | Show each pane, its agent and state (`--json` for scripts) |
+| `termoil doctor` | Check the hooks, the server, notifications and the detach key |
+| `termoil stats` | Show how long agents waited for you, and alerts you dismissed at once |
+| `termoil kill` | Stop termoil and every pane |
+
+### Configuration
+
+`~/.config/termoil/config.toml` (all keys are optional):
+
+```toml
+notify = "auto"          # auto, terminal, system, both or off
+sound = false            # play a sound with system notifications
+detach_key = "ctrl-space" # ctrl-space, ctrl-], ctrl-\ or ctrl-<letter>
+```
+
+With `auto`, termoil sends alerts through your terminal while a termoil window is open, and as macOS notifications when none is open. macOS uses Ctrl+Space to switch input sources; if that clashes, `termoil doctor` says so, and you can set another `detach_key`. termoil refuses `ctrl-c`, `ctrl-d`, `ctrl-h`, `ctrl-i`, `ctrl-j`, `ctrl-m`, `ctrl-q`, `ctrl-s` and `ctrl-z`, because programs in the pane need them.
+
 ## Keybindings
 
 ### Grid view
@@ -82,6 +115,7 @@ termoil kill
 | `1`-`9` | Attach to pane 1-9 |
 | Arrow keys, `h` `j` `k` `l`, `Tab` | Select a pane |
 | `,` | Name the selected pane (an empty name clears it) |
+| `g` | Attach to the next pane that needs you |
 | `]` / `[` | Select the next/previous pane that needs you |
 | `a` | Dismiss the alert on the selected pane |
 | `x` `x` | Close the selected pane |
@@ -93,12 +127,16 @@ termoil kill
 
 | Key | Action |
 |-----|--------|
-| `Ctrl+Space` | Detach, return to the grid |
+| `Ctrl+Space` (or `detach_key`) | Detach, return to the grid |
 | Everything else | Goes to the pane |
 
 ## How it works
 
-termoil marks a pane red when it needs you, and sends a desktop notification through your terminal. It uses three signals:
+termoil marks a pane red when it needs you, and sends a notification. It never alerts you about the pane you are looking at. An alert stays until you answer the agent: if you detach from a pane that still waits for you, it alerts again. `a` dismisses it.
+
+For Claude Code and Codex agents, the hooks from `termoil setup` report each event directly, so the state is exact: `needs you` (a permission prompt or a question), `working`, `done`, `idle` or `error`. A hooked Claude Code pane uses only its hooks. A hooked Codex pane also uses the prompt check below, because Codex has no hook for questions.
+
+For other programs, and for agents without hooks, termoil reads the screen. It uses three signals:
 
 1. **Agent notifications.** A terminal bell or an OSC 9, 99 or 777 notification from the pane. termoil shows the notification text in the pane title.
 2. **Finished turns.** A pane that printed output for 2 s or more and then stops for 1.5 s is marked `finished`. Agents draw a spinner while they work, so this catches the end of a turn even when the agent runs without permission prompts.
@@ -109,7 +147,7 @@ To get notification text from your agents:
 - Claude Code sends notifications by default when termoil runs in iTerm2, Ghostty or Kitty. In other terminals, set `"preferredNotifChannel": "terminal_bell"` in `~/.claude/settings.json`.
 - Codex: in `~/.codex/config.toml`, under `[tui]`, set `notifications = true` and `notification_method = "osc9"`. termoil reports panes you are not attached to as unfocused, so Codex sends their alerts.
 
-Each pane title shows its number, its name (or the running program or terminal title), the git branch of the program's working directory, and its state: `working`, `idle`, `waiting`, or `exited`.
+Each pane title shows its number, its name (or the running program or terminal title), the git branch of the program's working directory, and its state: `working`, `idle`, `waiting`, or `exited`. A hooked pane shows the agent, its state and how long it has been in that state, for example `claude · needs you: permission · 2m`.
 
 termoil spawns real PTY shells with full terminal emulation (colors, cursor positioning, alternate screen). Claude Code, Codex, Aider, vim and other TUI apps work inside panes.
 

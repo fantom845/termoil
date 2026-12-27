@@ -1,13 +1,12 @@
-use crate::{
-    pty::{Activity, Pane},
-    App, Confirm,
-};
+use crate::{pty::Pane, App, Confirm};
 use ratatui::{
     prelude::*,
     style::Modifier,
     widgets::{Block, Borders, Paragraph},
 };
 use std::f32::consts::TAU;
+use std::panic::{self, AssertUnwindSafe};
+use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CYAN: Color = Color::Rgb(80, 210, 255);
@@ -21,7 +20,21 @@ const ALERT_DIM: Color = Color::Rgb(80, 30, 30);
 const ALERT_CYCLE_TICKS: u64 = 90;
 const BRANCH: Color = Color::Rgb(200, 160, 255);
 const BRANCH_MAX: usize = 24;
-const HINTS: &str = "Enter attach · 1-9 attach pane · Ctrl+Space detach · n new · , rename · x close · r restart · ] next waiting · a dismiss · q leave · Q stop";
+
+fn hints(app: &App) -> String {
+    format!(
+        "Enter attach · 1-9 attach pane · {} detach · g next waiting · n new · , rename · x close · r restart · a dismiss · q leave · Q stop",
+        app.config.detach.label()
+    )
+}
+
+fn age(since: Instant) -> String {
+    match since.elapsed().as_secs() {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
+    }
+}
 
 fn mix_channel(a: u8, b: u8, t: f32) -> u8 {
     let t = t.clamp(0.0, 1.0);
@@ -117,7 +130,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_header(frame, app, Rect::new(area.x, area.y, area.width, 1));
     let region = panes_region(area);
     if app.panes.is_empty() {
-        draw_empty(frame, region);
+        draw_empty(frame, app, region);
     } else {
         draw_panes(frame, app, region);
     }
@@ -209,7 +222,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         ))
     } else {
         Line::from(Span::styled(
-            format!(" {HINTS} "),
+            format!(" {} ", hints(app)),
             Style::default().fg(MUTED),
         ))
     };
@@ -219,7 +232,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_empty(frame: &mut Frame, area: Rect) {
+fn draw_empty(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(DIM))
@@ -236,7 +249,10 @@ fn draw_empty(frame: &mut Frame, area: Rect) {
             Style::default().fg(MUTED),
         )),
         Line::from(Span::styled(
-            "Press Enter to attach to a pane. Press Ctrl+Space to come back.",
+            format!(
+                "Press Enter to attach to a pane. Press {} to come back.",
+                app.config.detach.label()
+            ),
             Style::default().fg(MUTED),
         )),
     ];
@@ -267,19 +283,27 @@ fn draw_panes(frame: &mut Frame, app: &App, area: Rect) {
             DIM
         };
 
-        let (state, state_color) = if waiting {
-            let reason = pane
-                .signal()
-                .filter(|s| *s != "bell" && !s.is_empty())
-                .map(|s| format!("waiting: {s}"))
-                .unwrap_or_else(|| "waiting".to_string());
-            (reason, ALERT)
+        let status = app.pane_status(i);
+        let mut parts: Vec<String> = status
+            .agent
+            .map(|a| a.name().to_string())
+            .into_iter()
+            .collect();
+        parts.push(match (status.state, status.reason) {
+            ("exited", code) => format!("exited {} · r restarts", code.unwrap_or_default()),
+            (state, Some(reason)) => format!("{}: {reason}", state.replace('_', " ")),
+            (state, None) => state.replace('_', " "),
+        });
+        if let Some(since) = status.since {
+            parts.push(age(since));
+        }
+        let state = parts.join(" · ");
+        let state_color = if waiting {
+            ALERT
+        } else if status.state == "working" {
+            WORKING
         } else {
-            match pane.activity() {
-                Activity::Working => ("working".to_string(), WORKING),
-                Activity::Idle => ("idle".to_string(), MUTED),
-                Activity::Exited(code) => (format!("exited {code} · r restarts"), MUTED),
-            }
+            MUTED
         };
         let width = usize::from(pane_area.width.saturating_sub(4));
         let state = truncate(&state, width / 2);
@@ -321,7 +345,9 @@ fn draw_panes(frame: &mut Frame, app: &App, area: Rect) {
             .style(Style::default().bg(BG));
 
         frame.render_widget(block, pane_area);
-        render_pane_cells(frame, pane, pane_area);
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            render_pane_cells(frame, pane, pane_area)
+        }));
     }
 }
 

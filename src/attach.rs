@@ -1,3 +1,5 @@
+use crate::config::DetachKey;
+
 pub const LONE_ESCAPE_POLLS: u8 = 2;
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
@@ -15,7 +17,7 @@ enum Detach {
     No,
 }
 
-fn is_ctrl_space(modifiers: Option<u32>) -> bool {
+fn is_ctrl(modifiers: Option<u32>) -> bool {
     let bits = modifiers.unwrap_or(1).saturating_sub(1) & !LOCKS;
     bits == CTRL || bits == CTRL | SHIFT
 }
@@ -24,9 +26,9 @@ fn number(field: Option<&[u8]>) -> Option<u32> {
     std::str::from_utf8(field?).ok()?.parse().ok()
 }
 
-fn detach_at(rest: &[u8]) -> Detach {
+fn detach_at(rest: &[u8], key: DetachKey) -> Detach {
     match rest {
-        [0x00, ..] => return Detach::At(1),
+        [byte, ..] if *byte == key.byte() => return Detach::At(1),
         [0x1b] | [0x1b, b'['] => return Detach::Incomplete,
         [0x1b, b'[', ..] => {}
         _ => return Detach::No,
@@ -41,16 +43,16 @@ fn detach_at(rest: &[u8]) -> Detach {
     let mut fields = rest[2..end].split(|&b| b == b';');
     let detach = match rest[end] {
         b'u' => {
-            let key = fields.next().and_then(|f| f.split(|&b| b == b':').next());
+            let code = fields.next().and_then(|f| f.split(|&b| b == b':').next());
             let mut modifier = fields.next().map(|f| f.split(|&b| b == b':'));
             let mods = modifier.as_mut().and_then(|m| number(m.next()));
             let event = modifier.and_then(|mut m| number(m.next())).unwrap_or(1);
-            number(key) == Some(32) && event == 1 && is_ctrl_space(mods)
+            number(code) == Some(key.codepoint()) && event == 1 && is_ctrl(mods)
         }
         b'~' => {
             number(fields.next()) == Some(27)
-                && is_ctrl_space(number(fields.next()))
-                && number(fields.next()) == Some(32)
+                && is_ctrl(number(fields.next()))
+                && number(fields.next()) == Some(key.codepoint())
         }
         _ => false,
     };
@@ -61,7 +63,12 @@ fn detach_at(rest: &[u8]) -> Detach {
     }
 }
 
-pub fn split_input(carry: &mut Vec<u8>, in_paste: &mut bool, incoming: &[u8]) -> (Vec<u8>, bool) {
+pub fn split_input(
+    carry: &mut Vec<u8>,
+    in_paste: &mut bool,
+    key: DetachKey,
+    incoming: &[u8],
+) -> (Vec<u8>, bool) {
     carry.extend_from_slice(incoming);
     let mut i = 0;
     while i < carry.len() {
@@ -82,7 +89,7 @@ pub fn split_input(carry: &mut Vec<u8>, in_paste: &mut bool, incoming: &[u8]) ->
             i += PASTE_START.len();
             continue;
         }
-        match detach_at(rest) {
+        match detach_at(rest, key) {
             Detach::At(len) => {
                 let forward = carry[..i].to_vec();
                 carry.drain(..i + len);
@@ -100,13 +107,15 @@ pub fn split_input(carry: &mut Vec<u8>, in_paste: &mut bool, incoming: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::split_input;
+    use crate::config::DetachKey;
 
     fn split_chunks(chunks: &[&[u8]]) -> (Vec<u8>, bool, Vec<u8>) {
         let mut carry = Vec::new();
         let mut in_paste = false;
         let mut forwarded = Vec::new();
         for chunk in chunks {
-            let (forward, detach) = split_input(&mut carry, &mut in_paste, chunk);
+            let (forward, detach) =
+                split_input(&mut carry, &mut in_paste, DetachKey::default(), chunk);
             forwarded.extend(forward);
             if detach {
                 return (forwarded, true, carry);
@@ -185,5 +194,22 @@ mod tests {
             (forwarded, detach, rest),
             (b"\x1b[200~a\x00b\x1b[201~".to_vec(), true, b"q".to_vec())
         );
+    }
+
+    #[test]
+    fn a_configured_key_detaches_and_ctrl_space_passes() {
+        let key = DetachKey::parse("ctrl-]").unwrap();
+        for seq in [&b"\x1d"[..], b"\x1b[93;5u", b"\x1b[27;5;93~"] {
+            let mut carry = Vec::new();
+            let mut in_paste = false;
+            let (forward, detach) =
+                split_input(&mut carry, &mut in_paste, key, &[b"a", seq].concat());
+            assert!(detach, "{seq:?}");
+            assert_eq!(forward, b"a");
+        }
+        let mut carry = Vec::new();
+        let (forward, detach) = split_input(&mut carry, &mut false, key, b"\x00\x1b[32;5u");
+        assert!(!detach);
+        assert_eq!(forward, b"\x00\x1b[32;5u");
     }
 }

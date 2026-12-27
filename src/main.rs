@@ -1,17 +1,24 @@
+mod agent;
 mod attach;
 mod client;
+mod config;
+mod doctor;
+mod events;
+mod hooks;
 mod input;
 mod metrics;
 mod proto;
 mod pty;
 mod scan;
 mod server;
+mod session;
 mod ui;
 mod watchdog;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use nix::unistd::Pid;
 use pty::Pane;
 use ratatui::prelude::*;
 use std::io::Write;
@@ -40,8 +47,32 @@ struct Cli {
 enum Command {
     /// Stop termoil and every pane it runs
     Kill,
+    /// Show each pane and its state
+    Status {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install the Claude Code and Codex hooks that tell termoil when an agent needs you
+    Setup {
+        /// Remove the termoil hooks
+        #[arg(long)]
+        uninstall: bool,
+        /// Do not ask before changing files
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Check hooks, server, notifications and keys
+    Doctor,
+    /// Show how long agents waited for you
+    Stats,
+    /// Report an agent event to termoil (called by the hooks)
+    Notify { agent: agent::Agent, event: String },
     #[command(hide = true)]
-    Server,
+    Server {
+        #[arg(long)]
+        restore: bool,
+    },
 }
 
 fn xterm_modifier_param(modifiers: KeyModifiers) -> u8 {
@@ -122,10 +153,21 @@ pub struct App {
     rename: Option<String>,
     cwd: PathBuf,
     metrics: metrics::Metrics,
+    pub config: config::Config,
+    next_id: u64,
+    closing: Vec<Pid>,
+    events: events::Log,
+}
+
+pub struct PaneStatus {
+    pub agent: Option<agent::Agent>,
+    pub state: &'static str,
+    pub reason: Option<String>,
+    pub since: Option<Instant>,
 }
 
 impl App {
-    fn new(metrics: metrics::Metrics) -> Self {
+    fn new(metrics: metrics::Metrics, config: config::Config, events: events::Log) -> Self {
         Self {
             panes: Vec::new(),
             selected: 0,
@@ -140,6 +182,10 @@ impl App {
             rename: None,
             cwd: std::env::current_dir().unwrap_or_default(),
             metrics,
+            config,
+            next_id: 1,
+            closing: Vec::new(),
+            events,
         }
     }
 
@@ -175,21 +221,25 @@ impl App {
             .collect()
     }
 
+    fn new_pane(&mut self, rows: u16, cols: u16, cwd: &std::path::Path) -> Result<Pane> {
+        let pane = Pane::spawn_shell(rows, cols, cwd, self.next_id)?;
+        self.next_id += 1;
+        Ok(pane)
+    }
+
     fn spawn_shell(&mut self, term_h: u16, term_w: u16) -> Result<()> {
         let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len() + 1);
         let (rows, cols) = sizes.last().copied().unwrap_or((24, 80));
-        let pane = Pane::spawn_shell(rows, cols, &self.cwd)?;
-        self.panes.push(pane);
-        self.attention.push(false);
-        self.attention_since.push(None);
-        self.prompts.push(Prompt::Absent);
-        self.selected = self.panes.len() - 1;
+        let cwd = self.cwd.clone();
+        let pane = self.new_pane(rows, cols, &cwd)?;
+        self.push_pane(pane);
         self.resize_all_to_grid(term_h, term_w);
         Ok(())
     }
 
     fn pump(&mut self, attached: Option<usize>, mirror: &mut dyn FnMut(&[u8])) -> Vec<usize> {
         self.tick = self.tick.wrapping_add(1);
+        let now = Instant::now();
         for (i, pane) in self.panes.iter_mut().enumerate() {
             if attached == Some(i) {
                 pane.read_available(Some(&mut *mirror));
@@ -204,22 +254,49 @@ impl App {
                     i + 1
                 ));
             }
+            if self.panes[i].take_screen_reset() {
+                self.say(format!(
+                    "Pane {} sent output that termoil could not read. termoil reset its screen.",
+                    i + 1
+                ));
+            }
         }
         if self.tick % BRANCH_REFRESH_TICKS == 1 {
             for pane in &mut self.panes {
                 pane.refresh_branch();
             }
         }
-        for (pid, code) in pty::reap_exited_children() {
-            if let Some(pane) = self.panes.iter_mut().find(|p| p.child_pid == pid) {
-                pane.mark_exited(code);
+        for pane in &mut self.panes {
+            if !pane.is_exited() {
+                if let Some(code) = pty::reap(pane.child_pid) {
+                    pane.mark_exited(code);
+                }
             }
         }
+        self.closing.retain(|pid| pty::reap(*pid).is_none());
         let mut newly = Vec::new();
         for (i, pane) in self.panes.iter_mut().enumerate() {
             let watching = attached == Some(i);
+            if pane.hooked.is_some() && (pane.is_exited() || pane.shell_in_foreground()) {
+                pane.hooked = None;
+            }
+            if pane.hooked.is_some() || pane.resume_gave_up() {
+                pane.resumed = None;
+            }
+            let screen_prompts = pane
+                .hooked
+                .as_ref()
+                .is_none_or(|h| h.agent.reads_prompts_from_screen());
+            if pane.hooked.is_some() {
+                pane.clear_signal();
+            }
             if watching || pane.is_exited() {
                 pane.clear_signal();
+                self.prompts[i] = Prompt::Absent;
+                if let Some(hooked) = pane.hooked.as_mut().filter(|_| watching) {
+                    hooked.mark_seen(now);
+                }
+            } else if !screen_prompts {
                 self.prompts[i] = Prompt::Absent;
             } else if pane.quiet() {
                 let shown = self
@@ -231,44 +308,203 @@ impl App {
                     (true, kept) => kept,
                 };
             }
-            let needs = pane.signal().is_some() || self.prompts[i] == Prompt::Waiting;
+            let hooked_alert = pane.hooked.as_ref().is_some_and(agent::Hooked::alerting);
+            let needs = !watching
+                && (hooked_alert || pane.signal().is_some() || self.prompts[i] == Prompt::Waiting);
 
             self.attention[i] = needs;
             if needs {
                 if self.attention_since[i].is_none() {
                     self.attention_since[i] = Some(self.tick);
                     self.metrics.attention(i);
+                    self.events.alert(pane.id, &alert_reason(pane));
                     newly.push(i);
                 }
-            } else {
-                self.attention_since[i] = None;
+            } else if self.attention_since[i].take().is_some() {
+                self.events
+                    .clear(pane.id, if watching { "seen" } else { "resolved" });
             }
         }
         newly
     }
 
+    fn alert_text(&self, i: usize) -> String {
+        let pane = &self.panes[i];
+        let what = match pane.hooked.as_ref().map(|h| &h.state) {
+            Some(agent::State::NeedsYou(agent::Need::Permission)) => "needs permission".to_string(),
+            Some(agent::State::NeedsYou(agent::Need::Question)) => "has a question".to_string(),
+            Some(agent::State::Done) => "finished".to_string(),
+            Some(agent::State::Error(reason)) if !reason.is_empty() => {
+                format!("stopped with an error: {reason}")
+            }
+            Some(agent::State::Error(_)) => "stopped with an error".to_string(),
+            _ => {
+                let reason = pane
+                    .signal()
+                    .filter(|s| *s != "bell" && !s.is_empty())
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                format!("needs input{reason}")
+            }
+        };
+        format!("pane {} ({}) {what}", i + 1, pane.display_name())
+    }
+
     fn notify(&self, newly: &[usize], bell: bool, out: &mut impl Write) {
-        if newly.is_empty() {
+        if newly.is_empty() || !self.config.notify.terminal() {
             return;
         }
         let mut text = String::new();
         for &i in newly {
-            let pane = &self.panes[i];
-            let reason = pane
-                .signal()
-                .filter(|s| *s != "bell" && !s.is_empty())
-                .map(|s| format!(": {s}"))
-                .unwrap_or_default();
-            text.push_str(&format!(
-                "\x1b]9;termoil: pane {} ({}) needs input{reason}\x1b\\",
-                i + 1,
-                pane.display_name()
-            ));
+            text.push_str(&format!("\x1b]9;termoil: {}\x1b\\", self.alert_text(i)));
         }
         if bell {
             text.push('\x07');
         }
         let _ = out.write_all(text.as_bytes());
+    }
+
+    fn apply_hook(&mut self, event: &agent::HookEvent) {
+        let Some(pane) = self
+            .panes
+            .iter_mut()
+            .find(|p| p.id == event.pane && !p.is_exited())
+        else {
+            return;
+        };
+        if agent::apply(&mut pane.hooked, event, Instant::now()) {
+            if let Some(hooked) = &pane.hooked {
+                self.events.state(pane.id, hooked.agent, &hooked.state);
+            }
+        }
+    }
+
+    pub fn pane_status(&self, i: usize) -> PaneStatus {
+        let pane = &self.panes[i];
+        let waiting = self.prompts[i] == Prompt::Waiting;
+        let activity = pane.activity();
+        if let pty::Activity::Exited(code) = activity {
+            return PaneStatus {
+                agent: None,
+                state: "exited",
+                reason: Some(code.to_string()),
+                since: None,
+            };
+        }
+        match &pane.hooked {
+            Some(hooked) => {
+                let (state, reason) = match (&hooked.state, activity) {
+                    (_, _) if waiting => ("waiting", Some("prompt".to_string())),
+                    (agent::State::Working, pty::Activity::Idle) => ("idle", None),
+                    (state, _) => (state.name(), state.reason()),
+                };
+                PaneStatus {
+                    agent: Some(hooked.agent),
+                    state,
+                    reason,
+                    since: Some(hooked.since),
+                }
+            }
+            None if self.attention[i] => PaneStatus {
+                agent: None,
+                state: "waiting",
+                reason: Some(
+                    pane.signal()
+                        .filter(|s| *s != "bell" && !s.is_empty())
+                        .unwrap_or("prompt")
+                        .to_string(),
+                ),
+                since: None,
+            },
+            None => PaneStatus {
+                agent: None,
+                state: match activity {
+                    pty::Activity::Working => "working",
+                    _ => "idle",
+                },
+                reason: None,
+                since: None,
+            },
+        }
+    }
+
+    fn status_json(&self) -> serde_json::Value {
+        let panes: Vec<serde_json::Value> = (0..self.panes.len())
+            .map(|i| {
+                let pane = &self.panes[i];
+                let status = self.pane_status(i);
+                serde_json::json!({
+                    "number": i + 1,
+                    "id": pane.id,
+                    "name": pane.name,
+                    "label": pane.label(),
+                    "agent": status.agent.map(agent::Agent::name),
+                    "state": status.state,
+                    "reason": status.reason,
+                    "seconds": status.since.map(|s| s.elapsed().as_secs()),
+                    "attention": self.attention[i],
+                    "branch": pane.branch(),
+                    "cwd": pane.current_dir(),
+                    "session": pane.hooked.as_ref().and_then(|h| h.session.clone()),
+                })
+            })
+            .collect();
+        serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "panes": panes })
+    }
+
+    fn snapshot(&self) -> Vec<session::Saved> {
+        self.panes
+            .iter()
+            .filter(|p| !p.is_exited())
+            .map(|pane| {
+                let bound = pane
+                    .hooked
+                    .as_ref()
+                    .and_then(|h| h.session.clone().map(|s| (h.agent, s)))
+                    .or_else(|| pane.resumed.clone());
+                session::Saved {
+                    name: pane.name.clone(),
+                    cwd: pane.current_dir(),
+                    agent: bound.as_ref().map(|(agent, _)| *agent),
+                    session: bound.map(|(_, session)| session),
+                }
+            })
+            .collect()
+    }
+
+    fn restore(&mut self, saved: &[session::Saved], term_h: u16, term_w: u16) {
+        for entry in saved
+            .iter()
+            .take(MAX_PANES.saturating_sub(self.panes.len()))
+        {
+            let mut pane = match self.new_pane(24, 80, &entry.cwd) {
+                Ok(pane) => pane,
+                Err(err) => {
+                    self.say(format!("Could not restore a pane: {err}"));
+                    continue;
+                }
+            };
+            pane.name = entry.name.clone();
+            if let (Some(agent), Some(session)) = (entry.agent, entry.session.as_deref()) {
+                if agent::valid_session(session) {
+                    pane.type_when_ready(
+                        format!("{}\r", agent.resume_command(session)).into_bytes(),
+                    );
+                    pane.resumed = Some((agent, session.to_string()));
+                }
+            }
+            self.push_pane(pane);
+        }
+        self.resize_all_to_grid(term_h, term_w);
+        self.say(format!("Restored {} panes", saved.len()));
+    }
+
+    fn push_pane(&mut self, pane: Pane) {
+        self.panes.push(pane);
+        self.attention.push(false);
+        self.attention_since.push(None);
+        self.prompts.push(Prompt::Absent);
+        self.selected = self.panes.len() - 1;
     }
 
     fn resize_all_to_grid(&mut self, term_h: u16, term_w: u16) {
@@ -280,7 +516,7 @@ impl App {
 
     fn close_selected_pane(&mut self, term_h: u16, term_w: u16) {
         let idx = self.selected;
-        self.panes[idx].terminate();
+        self.stop_pane(idx);
         self.panes.remove(idx);
         self.attention.remove(idx);
         self.attention_since.remove(idx);
@@ -297,10 +533,10 @@ impl App {
         let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len());
         let (rows, cols) = sizes.get(idx).copied().unwrap_or((24, 80));
         let cwd = self.panes[idx].cwd.clone();
-        match Pane::spawn_shell(rows, cols, &cwd) {
+        match self.new_pane(rows, cols, &cwd) {
             Ok(mut new_pane) => {
                 new_pane.name = self.panes[idx].name.take();
-                self.panes[idx].terminate();
+                self.stop_pane(idx);
                 self.panes[idx] = new_pane;
                 self.attention[idx] = false;
                 self.attention_since[idx] = None;
@@ -338,14 +574,28 @@ impl App {
         };
     }
 
+    fn stop_pane(&mut self, idx: usize) {
+        let pane = &self.panes[idx];
+        if !pane.is_exited() {
+            pane.terminate();
+            self.closing.push(pane.child_pid);
+        }
+    }
+
     fn acknowledge_selected_attention(&mut self) {
         let idx = self.selected;
         if self.prompts[idx] == Prompt::Waiting {
             self.prompts[idx] = Prompt::Dismissed;
         }
-        self.panes[idx].clear_signal();
+        let pane = &mut self.panes[idx];
+        pane.clear_signal();
+        if let Some(hooked) = pane.hooked.as_mut() {
+            hooked.dismiss(Instant::now());
+        }
+        if self.attention_since[idx].take().is_some() {
+            self.events.clear(pane.id, "dismissed");
+        }
         self.attention[idx] = false;
-        self.attention_since[idx] = None;
     }
 
     fn navigate(&mut self, direction: KeyCode) {
@@ -438,6 +688,13 @@ impl App {
             KeyCode::Char(']') => self.focus_attention(true),
             KeyCode::Char('[') => self.focus_attention(false),
             KeyCode::Char('a') if has_panes => self.acknowledge_selected_attention(),
+            KeyCode::Char('g') => match self.attention_queue().first() {
+                Some(&idx) => {
+                    self.selected = idx;
+                    return Action::Attach(idx);
+                }
+                None => self.say("No pane is waiting for input"),
+            },
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as u8 - b'1') as usize;
                 if idx < self.panes.len() {
@@ -493,9 +750,17 @@ impl App {
         Action::None
     }
 
-    fn key_sent(&mut self, idx: usize) {
-        let generation = self.panes[idx].output_generation();
-        self.metrics.key_sent(idx, generation);
+    fn forward(&mut self, idx: usize, bytes: &[u8]) {
+        let pane = &mut self.panes[idx];
+        self.metrics.key_sent(idx, pane.output_generation());
+        if let Some(hooked) = pane
+            .hooked
+            .as_mut()
+            .filter(|_| !only_terminal_reports(bytes))
+        {
+            hooked.answered(Instant::now());
+        }
+        pane.write_bytes(bytes);
     }
 
     fn poll_echo(&mut self) {
@@ -507,6 +772,39 @@ impl App {
     fn record_frame(&mut self, started: Instant) {
         self.metrics.frame(started.elapsed());
         self.poll_echo();
+    }
+}
+
+fn only_terminal_reports(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        let Some(rest) = bytes.strip_prefix(b"\x1b[") else {
+            return false;
+        };
+        bytes = match rest {
+            [b'I' | b'O', rest @ ..] => rest,
+            [b'M', _, _, _, rest @ ..] => rest,
+            [b'<', rest @ ..] => match rest.iter().position(|b| matches!(b, b'M' | b'm')) {
+                Some(end) if rest[..end].iter().all(|b| b.is_ascii_digit() || *b == b';') => {
+                    &rest[end + 1..]
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+    }
+    true
+}
+
+fn alert_reason(pane: &Pane) -> String {
+    match &pane.hooked {
+        Some(hooked) => match hooked.state.reason() {
+            Some(reason) => format!("{}:{reason}", hooked.state.name()),
+            None => hooked.state.name().to_string(),
+        },
+        None => pane.signal().unwrap_or("prompt").to_string(),
     }
 }
 
@@ -576,19 +874,31 @@ fn encode_key(key: KeyCode, modifiers: KeyModifiers) -> Option<Vec<u8>> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let socket = proto::socket_path()?;
+    let inside_pane = std::env::var_os(pty::PANE_ENV).is_some();
     let message = match cli.command {
-        Some(Command::Server) => return server::run(&socket),
-        Some(Command::Kill) => {
-            if std::env::var_os(pty::PANE_ENV).is_some() {
-                bail!("termoil kill does not run inside a termoil pane. Press Ctrl+Space, then Q Q to stop termoil.");
-            }
-            client::kill(&socket)?
+        Some(Command::Notify { agent, event }) => {
+            hooks::notify(agent, &event);
+            return Ok(());
         }
-        None => {
-            if std::env::var_os(pty::PANE_ENV).is_some() {
-                bail!("termoil already runs this pane. Press Ctrl+Space to go back to it.");
+        Some(Command::Server { restore }) => return server::run(&proto::socket_path()?, restore),
+        Some(Command::Kill) => {
+            if inside_pane {
+                let detach = config::Config::load().unwrap_or_default().detach.label();
+                bail!("termoil kill does not run inside a termoil pane. Press {detach}, then Q Q to stop termoil.");
             }
+            client::kill(&proto::socket_path()?)?
+        }
+        Some(Command::Status { json }) => client::status(&proto::socket_path()?, json)?,
+        Some(Command::Setup { uninstall, yes }) => hooks::setup(uninstall, yes)?,
+        Some(Command::Doctor) => doctor::run(proto::socket_path()),
+        Some(Command::Stats) => events::stats()?,
+        None => {
+            if inside_pane {
+                let detach = config::Config::load().unwrap_or_default().detach.label();
+                bail!("termoil already runs this pane. Press {detach} to go back to it.");
+            }
+            config::Config::load()?;
+            let socket = proto::socket_path()?;
             let original_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |panic_info| {
                 client::restore_terminal();
@@ -605,7 +915,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_key;
+    use super::{encode_key, only_terminal_reports};
     use crossterm::event::{KeyCode, KeyModifiers};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Vec<u8> {
@@ -672,5 +982,15 @@ mod tests {
     fn unsupported_keys_have_no_encoding() {
         assert_eq!(encode_key(KeyCode::F(13), KeyModifiers::NONE), None);
         assert_eq!(encode_key(KeyCode::CapsLock, KeyModifiers::NONE), None);
+    }
+
+    #[test]
+    fn terminal_reports_are_not_answers() {
+        assert!(only_terminal_reports(b"\x1b[O\x1b[I"));
+        assert!(only_terminal_reports(b"\x1b[<35;10;5M\x1b[<0;1;1m"));
+        assert!(only_terminal_reports(b"\x1b[M !!"));
+        for input in [&b"y"[..], b"\r", b"\x1b[B", b"\x1b", b"\x1b[O1", b""] {
+            assert!(!only_terminal_reports(input), "{input:?}");
+        }
     }
 }

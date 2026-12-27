@@ -1,6 +1,8 @@
+use crate::agent::HookEvent;
 use crate::input::{Input, InputParser};
 use crate::proto::{self, FrameReader, ToClient, ToServer};
-use crate::{attach, encode_key, metrics, ui, Action, App};
+use crate::session::{self, Saved};
+use crate::{attach, config, encode_key, events, metrics, ui, Action, App};
 use anyhow::{bail, Context, Result};
 use crossterm::event::{DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyEvent};
 use crossterm::queue;
@@ -15,7 +17,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +30,7 @@ const OUTPUT_CHUNK: usize = 1 << 20;
 const HELLO_WAIT: Duration = Duration::from_secs(2);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 const STARTUP_GRACE: Duration = Duration::from_secs(10);
+const SAVE_TICKS: u64 = 30;
 
 #[derive(Clone, Default)]
 struct Output(Rc<RefCell<Vec<u8>>>);
@@ -78,23 +82,46 @@ enum Flow {
     Stop,
 }
 
+struct Pending {
+    stream: UnixStream,
+    frames: FrameReader,
+    since: Instant,
+}
+
 struct Server {
     app: App,
     output: Output,
     client: Option<Client>,
     held_alerts: Vec<usize>,
+    pending: Vec<Pending>,
+    socket: PathBuf,
+    restore: Vec<Saved>,
+    saved: Option<Vec<Saved>>,
 }
 
-pub fn run(socket: &Path) -> Result<()> {
+pub fn run(socket: &Path, restore: bool) -> Result<()> {
     let Some(listener) = bind(socket)? else {
         eprintln!("termoil: a server already listens on {}", socket.display());
         return Ok(());
     };
+    listener.set_nonblocking(true)?;
     let mut server = Server {
-        app: App::new(metrics::Metrics::from_env()?),
+        app: App::new(
+            metrics::Metrics::from_env()?,
+            config::Config::load()?,
+            events::Log::open(),
+        ),
         output: Output::default(),
         client: None,
         held_alerts: Vec::new(),
+        pending: Vec::new(),
+        socket: socket.to_path_buf(),
+        restore: if restore {
+            session::load(socket)
+        } else {
+            Vec::new()
+        },
+        saved: None,
     };
     let result = server.serve(&listener);
     let _ = std::fs::remove_file(socket);
@@ -130,19 +157,45 @@ fn leave_message(live: usize) -> String {
     }
 }
 
-fn first_message(stream: &mut UnixStream, frames: &mut FrameReader) -> io::Result<ToServer> {
-    stream.set_read_timeout(Some(HELLO_WAIT))?;
+fn system_notify(body: &str, sound: bool) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let show = if sound {
+        "display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\""
+    } else {
+        "display notification (item 2 of argv) with title (item 1 of argv)"
+    };
+    let child = Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            show,
+            "-e",
+            "end run",
+            "termoil",
+            body,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+fn drain(stream: &mut UnixStream, frames: &mut FrameReader) -> bool {
     let mut buf = [0u8; 4096];
     loop {
-        if let Some(message) = frames.next_to_server()? {
-            stream.set_read_timeout(None)?;
-            return Ok(message);
+        match stream.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => frames.push(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
         }
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        frames.push(&buf[..n]);
     }
 }
 
@@ -155,6 +208,7 @@ impl Server {
                 && self.app.live_pane_count() == 0
                 && started.elapsed() > STARTUP_GRACE
             {
+                self.save_session();
                 return Ok(());
             }
             let timeout = match self.client.as_ref().map(|client| &client.view) {
@@ -162,21 +216,29 @@ impl Server {
                 Some(View::Grid) => GRID_POLL_MS,
                 Some(View::Attached { .. }) => ATTACHED_POLL_MS,
             };
-            let (listener_ready, client_ready) = {
+            let (listener_ready, client_ready, pending_ready) = {
                 let mut fds = vec![PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
                 if let Some(client) = &self.client {
                     fds.push(PollFd::new(client.stream.as_fd(), PollFlags::POLLIN));
+                }
+                let first_pending = fds.len();
+                for pending in &self.pending {
+                    fds.push(PollFd::new(pending.stream.as_fd(), PollFlags::POLLIN));
                 }
                 match poll(&mut fds, timeout) {
                     Ok(_) | Err(Errno::EINTR) => {}
                     Err(err) => return Err(err.into()),
                 }
-                let ready = |fd: Option<&PollFd>| {
-                    fd.and_then(|fd| fd.revents()).is_some_and(|r| {
+                let ready = |fd: &PollFd| {
+                    fd.revents().is_some_and(|r| {
                         r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
                     })
                 };
-                (ready(fds.first()), ready(fds.get(1)))
+                (
+                    ready(&fds[0]),
+                    first_pending == 2 && ready(&fds[1]),
+                    fds[first_pending..].iter().map(ready).collect::<Vec<_>>(),
+                )
             };
             let flow = if client_ready {
                 self.read_client()?
@@ -186,11 +248,25 @@ impl Server {
             if let Flow::Stop = flow {
                 return Ok(());
             }
-            if listener_ready {
-                if let Flow::Stop = self.accept(listener)? {
-                    return Ok(());
-                }
+            if let Flow::Stop = self.read_pending(&pending_ready)? {
+                return Ok(());
             }
+            if listener_ready {
+                self.accept(listener);
+            }
+        }
+    }
+
+    fn save_session(&mut self) {
+        if !self.restore.is_empty() {
+            return;
+        }
+        let snapshot = self.app.snapshot();
+        if self.saved.as_ref() != Some(&snapshot)
+            && (self.saved.is_some() || !snapshot.is_empty())
+            && session::save(&self.socket, &snapshot).is_ok()
+        {
+            self.saved = Some(snapshot);
         }
     }
 
@@ -210,7 +286,14 @@ impl Server {
         let newly = self.app.pump(attached.map(|(pane, _)| pane), &mut |bytes| {
             output.push(bytes)
         });
+        if !newly.is_empty() && self.app.config.notify.system(self.client.is_some()) {
+            let body: Vec<String> = newly.iter().map(|&i| self.app.alert_text(i)).collect();
+            system_notify(&body.join("\n"), self.app.config.sound);
+        }
         self.held_alerts.extend(newly);
+        if self.app.tick.is_multiple_of(SAVE_TICKS) {
+            self.save_session();
+        }
         match attached {
             Some((pane, was_running)) => {
                 if self.app.panes[pane].at_boundary() {
@@ -283,22 +366,63 @@ impl Server {
         self.dismiss(reason);
     }
 
-    fn accept(&mut self, listener: &UnixListener) -> Result<Flow> {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return Ok(Flow::Continue);
-        };
-        match proto::peer_uid(&stream) {
-            Ok(uid) if uid == proto::current_uid() => {}
-            _ => {
-                eprintln!("termoil: refused a connection from another user");
-                return Ok(Flow::Continue);
+    fn accept(&mut self, listener: &UnixListener) {
+        while let Ok((stream, _)) = listener.accept() {
+            match proto::peer_uid(&stream) {
+                Ok(uid) if uid == proto::current_uid() => {}
+                _ => {
+                    eprintln!("termoil: refused a connection from another user");
+                    continue;
+                }
+            }
+            if stream.set_nonblocking(true).is_ok() {
+                self.pending.push(Pending {
+                    stream,
+                    frames: FrameReader::default(),
+                    since: Instant::now(),
+                });
             }
         }
-        let mut frames = FrameReader::default();
-        let Ok(first) = first_message(&mut stream, &mut frames) else {
+    }
+
+    fn read_pending(&mut self, ready: &[bool]) -> Result<Flow> {
+        let waiting = std::mem::take(&mut self.pending);
+        for (i, mut pending) in waiting.into_iter().enumerate() {
+            let open = !ready.get(i).copied().unwrap_or(false)
+                || drain(&mut pending.stream, &mut pending.frames);
+            match pending.frames.next_to_server() {
+                Ok(Some(message)) => {
+                    if let Flow::Stop = self.first_message(pending, message)? {
+                        return Ok(Flow::Stop);
+                    }
+                }
+                Ok(None) if open && pending.since.elapsed() < HELLO_WAIT => {
+                    self.pending.push(pending)
+                }
+                _ => {}
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn first_message(&mut self, pending: Pending, message: ToServer) -> Result<Flow> {
+        let Pending {
+            mut stream, frames, ..
+        } = pending;
+        if let ToServer::Notify(payload) = &message {
+            if let Ok(event) = serde_json::from_slice::<HookEvent>(payload) {
+                self.app.apply_hook(&event);
+            }
             return Ok(Flow::Continue);
-        };
-        match first {
+        }
+        if stream
+            .set_nonblocking(false)
+            .and_then(|()| stream.set_write_timeout(Some(WRITE_WAIT)))
+            .is_err()
+        {
+            return Ok(Flow::Continue);
+        }
+        match message {
             ToServer::Kill => {
                 let live = self.app.live_pane_count();
                 self.stop("termoil was stopped by termoil kill.");
@@ -317,6 +441,10 @@ impl Server {
             } if protocol == proto::PROTOCOL => {
                 self.app.cwd = cwd;
                 self.connect(stream, frames, rows, cols)?;
+                let saved = std::mem::take(&mut self.restore);
+                if !saved.is_empty() {
+                    self.app.restore(&saved, rows, cols);
+                }
                 self.handle_messages()
             }
             ToServer::Hello { .. } => {
@@ -324,7 +452,15 @@ impl Server {
                 let _ = proto::send(&mut stream, &ToClient::Exit(reason.to_string()).encode());
                 Ok(Flow::Continue)
             }
-            ToServer::Input(_) | ToServer::Resize { .. } => Ok(Flow::Continue),
+            ToServer::Status => {
+                let mut status = self.app.status_json();
+                status["client"] = serde_json::json!(self.client.is_some());
+                let _ = proto::send(&mut stream, &ToClient::Exit(status.to_string()).encode());
+                Ok(Flow::Continue)
+            }
+            ToServer::Input(_) | ToServer::Resize { .. } | ToServer::Notify(_) => {
+                Ok(Flow::Continue)
+            }
         }
     }
 
@@ -336,7 +472,6 @@ impl Server {
         cols: u16,
     ) -> Result<()> {
         self.dismiss("termoil was opened in another terminal.");
-        stream.set_write_timeout(Some(WRITE_WAIT))?;
         let mut terminal = Terminal::with_options(
             CrosstermBackend::new(self.output.clone()),
             TerminalOptions {
@@ -403,7 +538,10 @@ impl Server {
                     }
                 }
                 ToServer::Resize { rows, cols } => self.resize(rows, cols)?,
-                ToServer::Hello { .. } | ToServer::Kill => self.drop_client(),
+                ToServer::Hello { .. }
+                | ToServer::Kill
+                | ToServer::Notify(_)
+                | ToServer::Status => self.drop_client(),
             }
         }
         Ok(Flow::Continue)
@@ -439,15 +577,15 @@ impl Server {
             } => {
                 *idle_polls = 0;
                 let pane = *pane;
-                let (forward, detach) = attach::split_input(carry, in_paste, bytes);
+                let (forward, detach) =
+                    attach::split_input(carry, in_paste, self.app.config.detach, bytes);
                 let rest = if detach {
                     std::mem::take(carry)
                 } else {
                     Vec::new()
                 };
                 if !forward.is_empty() {
-                    self.app.key_sent(pane);
-                    self.app.panes[pane].write_bytes(&forward);
+                    self.app.forward(pane, &forward);
                 }
                 if !detach {
                     return Ok(Flow::Continue);
@@ -525,7 +663,7 @@ impl Server {
                     for event in events.by_ref() {
                         if let Input::Key(code, modifiers) = event {
                             if let Some(bytes) = encode_key(code, modifiers) {
-                                self.app.panes[pane].write_bytes(&bytes);
+                                self.app.forward(pane, &bytes);
                             }
                         }
                     }
