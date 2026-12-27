@@ -29,6 +29,7 @@ enum State {
 pub struct Scanner {
     state: State,
     buf: Vec<u8>,
+    utf8_left: u8,
 }
 
 impl Scanner {
@@ -36,7 +37,12 @@ impl Scanner {
         Self {
             state: State::Ground,
             buf: Vec::new(),
+            utf8_left: 0,
         }
+    }
+
+    pub fn at_boundary(&self) -> bool {
+        self.state == State::Ground && self.utf8_left == 0
     }
 
     pub fn feed(&mut self, data: &[u8], events: &mut Vec<Event>) {
@@ -47,11 +53,20 @@ impl Scanner {
 
     fn step(&mut self, byte: u8, events: &mut Vec<Event>) {
         match self.state {
-            State::Ground => match byte {
-                0x1b => self.state = State::Escape,
-                0x07 => events.push(Event::Bell),
-                _ => {}
-            },
+            State::Ground => {
+                self.utf8_left = match byte {
+                    0x80..=0xbf => self.utf8_left.saturating_sub(1),
+                    0xc0..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf7 => 3,
+                    _ => 0,
+                };
+                match byte {
+                    0x1b => self.state = State::Escape,
+                    0x07 => events.push(Event::Bell),
+                    _ => {}
+                }
+            }
             State::Escape => {
                 self.buf.clear();
                 self.state = match byte {
@@ -170,6 +185,24 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::{Event, Scanner};
+
+    #[test]
+    fn boundary_only_between_sequences_and_characters() {
+        let mut scanner = Scanner::new();
+        let mut events = Vec::new();
+        for (chunk, at_boundary) in [
+            (&b"plain"[..], true),
+            ("é".as_bytes()[..1].as_ref(), false),
+            ("é".as_bytes()[1..].as_ref(), true),
+            (b"\x1b]0;title", false),
+            (b"\x07", true),
+            (b"\x1b[3", false),
+            (b"1m", true),
+        ] {
+            scanner.feed(chunk, &mut events);
+            assert_eq!(scanner.at_boundary(), at_boundary, "after {chunk:?}");
+        }
+    }
 
     fn scan_chunks(chunks: &[&[u8]]) -> Vec<Event> {
         let mut scanner = Scanner::new();

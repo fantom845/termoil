@@ -197,6 +197,14 @@ impl App {
                 pane.read_available(None);
             }
         }
+        for i in 0..self.panes.len() {
+            if self.panes[i].take_dropped_input() {
+                self.say(format!(
+                    "Pane {} is not reading its input. termoil dropped the rest of it.",
+                    i + 1
+                ));
+            }
+        }
         if self.tick % BRANCH_REFRESH_TICKS == 1 {
             for pane in &mut self.panes {
                 pane.refresh_branch();
@@ -571,7 +579,12 @@ fn main() -> Result<()> {
     let socket = proto::socket_path()?;
     let message = match cli.command {
         Some(Command::Server) => return server::run(&socket),
-        Some(Command::Kill) => client::kill(&socket)?,
+        Some(Command::Kill) => {
+            if std::env::var_os(pty::PANE_ENV).is_some() {
+                bail!("termoil kill does not run inside a termoil pane. Press Ctrl+Space, then Q Q to stop termoil.");
+            }
+            client::kill(&socket)?
+        }
         None => {
             if std::env::var_os(pty::PANE_ENV).is_some() {
                 bail!("termoil already runs this pane. Press Ctrl+Space to go back to it.");

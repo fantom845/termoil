@@ -23,6 +23,7 @@
 - [x] Pane rename (`,`), git branch labels, up to 16 panes.
 - [x] Unit tests and stress gate for lifecycle, detection, attach fidelity and throughput.
 - [x] Background server owns the panes: `q` leaves, panes keep running, `termoil` reconnects, `QQ` or `termoil kill` stops everything.
+- [x] Fix review findings: PTY fd leak between panes, ignored SIGPIPE, server freeze on a large paste, alerts that split escape sequences, kitty detach with lock keys, `termoil kill` inside a pane.
 
 ## Priority Before New Features
 - [ ] Add semantic prompt support (OSC 133 zones) for future jump-to-latest-prompt behavior in long sessions.

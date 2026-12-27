@@ -65,7 +65,7 @@ Press `n` to spawn a shell and run an agent in it. Press `Enter` (or the pane nu
 
 An attached pane gets the whole terminal. termoil passes its output and your input through unchanged, so scrolling, mouse selection, copy and paste, and key combinations work as they do in a plain terminal. When you attach, termoil clears the terminal's scrollback and replays the pane's last 1000 lines.
 
-Press `q` to leave termoil. Your panes keep running in the background. Run `termoil` again, in this or any other terminal (an SSH session too), to return to them. New panes start in the directory where you ran `termoil`. If you open termoil in a second terminal, the first one closes. To stop termoil and every pane, press `Q` `Q` or run:
+Press `q` to leave termoil. Your panes keep running in the background. Run `termoil` again, in this or any other terminal (an SSH session too), to return to them. New panes start in the directory where you ran `termoil`. If you open termoil in a second terminal, the first one closes. To stop termoil and every pane, press `Q` `Q` or run this outside termoil:
 
 ```bash
 termoil kill

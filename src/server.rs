@@ -58,6 +58,7 @@ enum View {
         pane: usize,
         was_running: bool,
         carry: Vec<u8>,
+        in_paste: bool,
         idle_polls: u8,
     },
 }
@@ -81,6 +82,7 @@ struct Server {
     app: App,
     output: Output,
     client: Option<Client>,
+    held_alerts: Vec<usize>,
 }
 
 pub fn run(socket: &Path) -> Result<()> {
@@ -92,6 +94,7 @@ pub fn run(socket: &Path) -> Result<()> {
         app: App::new(metrics::Metrics::from_env()?),
         output: Output::default(),
         client: None,
+        held_alerts: Vec::new(),
     };
     let result = server.serve(&listener);
     let _ = std::fs::remove_file(socket);
@@ -207,9 +210,13 @@ impl Server {
         let newly = self.app.pump(attached.map(|(pane, _)| pane), &mut |bytes| {
             output.push(bytes)
         });
+        self.held_alerts.extend(newly);
         match attached {
             Some((pane, was_running)) => {
-                self.app.notify(&newly, true, &mut self.output.clone());
+                if self.app.panes[pane].at_boundary() {
+                    let alerts = std::mem::take(&mut self.held_alerts);
+                    self.app.notify(&alerts, true, &mut self.output.clone());
+                }
                 self.app.poll_echo();
                 if was_running && self.app.panes[pane].is_exited() {
                     self.detach()?;
@@ -223,7 +230,8 @@ impl Server {
                     }
                     None => self.app.poll_echo(),
                 }
-                self.app.notify(&newly, false, &mut self.output.clone());
+                let alerts = std::mem::take(&mut self.held_alerts);
+                self.app.notify(&alerts, false, &mut self.output.clone());
             }
         }
         self.flush();
@@ -425,12 +433,13 @@ impl Server {
             View::Attached {
                 pane,
                 carry,
+                in_paste,
                 idle_polls,
                 ..
             } => {
                 *idle_polls = 0;
                 let pane = *pane;
-                let (forward, detach) = attach::split_input(carry, bytes);
+                let (forward, detach) = attach::split_input(carry, in_paste, bytes);
                 let rest = if detach {
                     std::mem::take(carry)
                 } else {
@@ -543,6 +552,7 @@ impl Server {
             pane: idx,
             was_running: !pane.is_exited(),
             carry: Vec::new(),
+            in_paste: false,
             idle_polls: 0,
         };
         Ok(())
@@ -559,6 +569,8 @@ impl Server {
         client.keys = InputParser::default();
         let mut out = self.output.clone();
         out.push(attach::RESET);
+        let alerts = std::mem::take(&mut self.held_alerts);
+        self.app.notify(&alerts, false, &mut out);
         if let Some(pane) = self.app.panes.get_mut(pane) {
             pane.set_focus(false);
         }

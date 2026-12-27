@@ -1,14 +1,17 @@
 use crate::scan::{Event, Scanner};
 use anyhow::Result;
 use nix::errno::Errno;
-use nix::pty::openpty;
+use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
+use nix::pty::{openpty, Winsize};
 use nix::sys::select::{select, FdSet};
 use nix::sys::time::{TimeVal, TimeValLike};
-use nix::unistd::{close, dup2, execvp, fork, read, setsid, write as nix_write, ForkResult, Pid};
-use std::ffi::CString;
+use nix::unistd::{read, write as nix_write, Pid};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -18,6 +21,7 @@ use std::time::{Duration, Instant};
 const PTY_READ_BUF_SIZE: usize = 16384;
 const PTY_QUEUE_CHUNKS: usize = 16;
 const PTY_TICK_BUDGET_BYTES: usize = 64 * 1024;
+const INPUT_QUEUE_MAX: usize = 8 << 20;
 const READER_WAKE_MS: i64 = 50;
 const READER_BACKLOG_WAKE_MS: i64 = 2;
 const MIN_PANE_SIZE: u16 = 2;
@@ -109,6 +113,8 @@ pub struct Pane {
     last_output: Option<Instant>,
     busy_since: Option<Instant>,
     output_generation: u64,
+    input: Vec<u8>,
+    dropped_input: bool,
     branch: Option<String>,
     pub name: Option<String>,
     pub cwd: PathBuf,
@@ -231,73 +237,71 @@ fn git_branch(dir: &Path) -> Option<String> {
 impl Pane {
     pub fn spawn_shell(rows: u16, cols: u16, cwd: &Path) -> Result<Self> {
         let (rows, cols) = clamp_size(rows, cols);
-        let dir = CString::new(cwd.as_os_str().as_bytes())?;
-        let pty = openpty(None, None)?;
-        let slave_raw = pty.slave.as_raw_fd();
-
-        let ws = libc::winsize {
+        let size = Winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        unsafe { libc::ioctl(slave_raw, libc::TIOCSWINSZ, &ws) };
-
-        match unsafe { fork() }? {
-            ForkResult::Child => {
-                drop(pty.master);
-                unsafe { libc::chdir(dir.as_ptr()) };
-                let _ = setsid();
-                unsafe { libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) };
-
-                let _ = dup2(slave_raw, 0);
-                let _ = dup2(slave_raw, 1);
-                let _ = dup2(slave_raw, 2);
-                if slave_raw > 2 {
-                    let _ = close(slave_raw);
-                }
-
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-                let shell_c = CString::new(shell.as_str()).unwrap();
-                let term = CString::new("TERM=xterm-256color").unwrap();
-                unsafe { libc::putenv(term.into_raw()) };
-                let nested = CString::new(format!("{PANE_ENV}=1")).unwrap();
-                unsafe { libc::putenv(nested.into_raw()) };
-
-                let _ = execvp(&shell_c, &[&shell_c]);
-                std::process::exit(1);
-            }
-            ForkResult::Parent { child } => {
-                drop(pty.slave);
-
-                let (tx, rx) = mpsc::sync_channel(PTY_QUEUE_CHUNKS);
-                let reader_fd = pty.master.try_clone()?;
-                let reader_stop = Arc::new(AtomicBool::new(false));
-                let stop = Arc::clone(&reader_stop);
-                thread::spawn(move || read_loop(reader_fd, tx, stop));
-
-                Ok(Self {
-                    parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
-                    master: pty.master,
-                    rx,
-                    reader_stop,
-                    child_pid: child,
-                    scanner: Scanner::new(),
-                    modes: InputModes::default(),
-                    signal: None,
-                    exit_code: None,
-                    last_output: None,
-                    busy_since: None,
-                    output_generation: 0,
-                    branch: None,
-                    name: None,
-                    cwd: cwd.to_path_buf(),
-                })
-            }
+        let pty = openpty(&size, None)?;
+        for fd in [&pty.master, &pty.slave] {
+            fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         }
+        fcntl(pty.master.as_raw_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+
+        let cwd = if cwd.is_dir() {
+            cwd.to_path_buf()
+        } else {
+            std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+        };
+        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+        let mut command = Command::new(shell);
+        command
+            .current_dir(&cwd)
+            .env("TERM", "xterm-256color")
+            .env(PANE_ENV, "1")
+            .stdin(Stdio::from(pty.slave.try_clone()?))
+            .stdout(Stdio::from(pty.slave.try_clone()?))
+            .stderr(Stdio::from(pty.slave));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = Pid::from_raw(command.spawn()?.id() as i32);
+
+        let (tx, rx) = mpsc::sync_channel(PTY_QUEUE_CHUNKS);
+        let reader_fd = pty.master.try_clone()?;
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&reader_stop);
+        thread::spawn(move || read_loop(reader_fd, tx, stop));
+
+        Ok(Self {
+            parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            master: pty.master,
+            rx,
+            reader_stop,
+            child_pid: child,
+            scanner: Scanner::new(),
+            modes: InputModes::default(),
+            signal: None,
+            exit_code: None,
+            last_output: None,
+            busy_since: None,
+            output_generation: 0,
+            input: Vec::new(),
+            dropped_input: false,
+            branch: None,
+            name: None,
+            cwd,
+        })
     }
 
     pub fn read_available(&mut self, mut mirror: Option<Mirror>) {
+        self.flush_input();
         let attached = mirror.is_some();
         let mut events = Vec::new();
         let mut processed = 0;
@@ -513,7 +517,33 @@ impl Pane {
     }
 
     pub fn write_bytes(&mut self, data: &[u8]) {
-        let _ = nix_write(&self.master, data);
+        if self.input.len() + data.len() > INPUT_QUEUE_MAX {
+            self.dropped_input = true;
+            return;
+        }
+        self.input.extend_from_slice(data);
+        self.flush_input();
+    }
+
+    fn flush_input(&mut self) {
+        while !self.input.is_empty() {
+            match nix_write(&self.master, &self.input) {
+                Ok(0) | Err(Errno::EAGAIN) => break,
+                Ok(n) => {
+                    self.input.drain(..n);
+                }
+                Err(Errno::EINTR) => {}
+                Err(_) => self.input.clear(),
+            }
+        }
+    }
+
+    pub fn take_dropped_input(&mut self) -> bool {
+        std::mem::take(&mut self.dropped_input)
+    }
+
+    pub fn at_boundary(&self) -> bool {
+        self.scanner.at_boundary()
     }
 
     pub fn output_generation(&self) -> u64 {
@@ -521,6 +551,9 @@ impl Pane {
     }
 
     pub fn terminate(&self) {
+        if self.exit_code.is_some() {
+            return;
+        }
         unsafe {
             libc::kill(self.child_pid.as_raw(), libc::SIGHUP);
         }
@@ -559,6 +592,8 @@ impl Pane {
             last_output: None,
             busy_since: None,
             output_generation: 0,
+            input: Vec::new(),
+            dropped_input: false,
             branch: None,
             name: None,
             cwd: PathBuf::new(),

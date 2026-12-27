@@ -104,6 +104,8 @@ impl Harness {
             ws_ypixel: 0,
         };
         let pty = openpty(&size, None).expect("openpty");
+        let rc = unsafe { libc::fcntl(pty.master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(rc, 0, "set close-on-exec on the harness master");
         let slave = pty.slave;
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_termoil"));
@@ -1088,4 +1090,207 @@ fn s6_persistence() {
     );
     println!("S6 persistence ok: leave, flag with no UI, client kill, new pane in client cwd, takeover, nested guard, termoil kill");
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn pty_masters(pid: u32) -> usize {
+    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
+        return entries
+            .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
+            .filter(|target| target.to_string_lossy().contains("ptmx"))
+            .count();
+    }
+    let out = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-d", "0-65535"])
+        .output()
+        .expect("run lsof");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains("ptmx"))
+        .count()
+}
+
+fn assert_no_masters(server: u32, count: usize, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let shells = loop {
+        let shells: Vec<u32> = children_of(server)
+            .into_iter()
+            .filter(|c| !c.zombie && c.command.contains("bash"))
+            .map(|c| c.pid)
+            .collect();
+        if shells.len() == count {
+            break shells;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: server has {} pane shells, expected {count}",
+            shells.len()
+        );
+        sleep_ms(100);
+    };
+    for pid in shells {
+        assert_eq!(
+            pty_masters(pid),
+            0,
+            "{context}: pane shell {pid} holds a PTY master"
+        );
+    }
+}
+
+fn wait_text(path: &Path, within_ms: u64, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_millis(within_ms);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if done(&text) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: got {} bytes",
+            path.display(),
+            text.len()
+        );
+        sleep_ms(100);
+    }
+}
+
+fn alerts_at_boundaries(raw: &[u8]) -> usize {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Ground,
+        Escape,
+        Csi,
+        Osc,
+    }
+    let marker = b"\x1b]9;termoil: pane";
+    let mut state = State::Ground;
+    let mut utf8_left = 0u8;
+    let mut seen = 0;
+    for (i, &byte) in raw.iter().enumerate() {
+        if raw[i..].starts_with(marker) {
+            assert!(
+                state == State::Ground && utf8_left == 0,
+                "alert at byte {i} splits a sequence after {:?}",
+                String::from_utf8_lossy(&raw[i.saturating_sub(40)..i])
+            );
+            seen += 1;
+        }
+        state = match (state, byte) {
+            (_, 0x1b) => State::Escape,
+            (State::Ground, _) => {
+                utf8_left = match byte {
+                    0x80..=0xbf => utf8_left.saturating_sub(1),
+                    0xc0..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf7 => 3,
+                    _ => 0,
+                };
+                State::Ground
+            }
+            (State::Escape, b'[') => State::Csi,
+            (State::Escape, b']') => State::Osc,
+            (State::Escape, _) => State::Ground,
+            (State::Csi, 0x40..=0x7e) => State::Ground,
+            (State::Csi, _) => State::Csi,
+            (State::Osc, 0x07) => State::Ground,
+            (State::Osc, _) => State::Osc,
+        };
+    }
+    seen
+}
+
+#[test]
+#[ignore]
+fn s7_pane_environment() {
+    let bin = env!("CARGO_BIN_EXE_termoil");
+    let mut h = Harness::recording("s7", 40, 120);
+    h.spawn_panes(3);
+    h.wait_screen("grid", 3000, grid_visible);
+    let server = h.server();
+    assert_no_masters(server, 3, "3 panes");
+    h.send(b"xx");
+    h.panes -= 1;
+    assert_no_masters(server, 2, "after close");
+    h.spawn_panes(1);
+    h.send(b"rr");
+    sleep_ms(500);
+    assert_no_masters(server, 3, "after restart");
+
+    let pipe = h.dir.join("pipe");
+    h.run_in_pane(
+        1,
+        &format!(
+            "(yes | head -1 >/dev/null; echo ${{PIPESTATUS[0]}}) > {}",
+            pipe.display()
+        ),
+    );
+    let status = wait_text(&pipe, 5000, |t| t.ends_with('\n'));
+    assert_eq!(status.trim(), "141", "yes did not die of SIGPIPE");
+
+    let paste_out = h.dir.join("paste.out");
+    h.attach(1);
+    h.wait_screen("attached pane 1", 3000, |s| !grid_visible(s));
+    h.send(format!("sleep 6; cat > {}\r", paste_out.display()).as_bytes());
+    sleep_ms(300);
+    let body: String = (0..3000)
+        .map(|i| format!("{i:05} {}\n", "x".repeat(93)))
+        .collect();
+    let expected = format!("{body}after-paste\n");
+    let started = Instant::now();
+    h.send(body.as_bytes());
+    h.send(b"after-paste\n\x04");
+    h.send(CTRL_SPACE);
+    h.wait_screen("grid during a paste into a busy pane", 2000, grid_visible);
+    let grid_ms = started.elapsed().as_millis();
+    assert!(grid_ms < 2000, "grid took {grid_ms} ms during a paste");
+    wait_text(&paste_out, 15000, |t| t.len() >= expected.len());
+    let got = fs::read_to_string(&paste_out).expect("read paste output");
+    assert!(
+        got == expected,
+        "paste output differs: {} bytes, expected {}",
+        got.len(),
+        expected.len()
+    );
+
+    let kill_out = h.dir.join("kill.txt");
+    h.run_in_pane(
+        2,
+        &format!(
+            "{bin} kill > {out} 2>&1; echo exit=$? >> {out}",
+            out = kill_out.display()
+        ),
+    );
+    let text = wait_text(&kill_out, 5000, |t| t.contains("exit="));
+    assert!(
+        text.contains("does not run inside a termoil pane") && text.contains("exit=1"),
+        "termoil kill inside a pane printed {text:?}"
+    );
+    assert!(
+        alive(server),
+        "termoil kill inside a pane stopped the server"
+    );
+
+    h.run_in_pane(3, "sleep 3; printf '\\033]9;s7-alert\\033\\\\'; sleep 600");
+    let before = h.raw_len();
+    h.attach(1);
+    h.wait_screen("attached pane 1 for the flood", 3000, |s| !grid_visible(s));
+    h.send(
+        b"end=$((SECONDS+6)); i=0; while [ $SECONDS -lt $end ]; do i=$((i+1)); printf '\\303\\251\\342\\202\\254\\360\\237\\230\\200 line %d \\033]0;t%d\\007\\n' $i $i; done; echo flood-done\r",
+    );
+    h.wait_screen("flood ends", 15000, |s| s.contents().contains("flood-done"));
+    sleep_ms(300);
+    let raw = h.recorder().lock().expect("recorder lock").raw[before..].to_vec();
+    let alerts = alerts_at_boundaries(&raw);
+    assert!(alerts >= 1, "no alert for pane 3 during the flood");
+    assert!(
+        !String::from_utf8_lossy(&raw).contains('\u{FFFD}'),
+        "attached output has broken UTF-8"
+    );
+    h.send(CTRL_SPACE);
+    h.wait_screen("detach after flood", 3000, grid_visible);
+    println!(
+        "S7 pane environment ok: no PTY master leak, SIGPIPE default, grid in {grid_ms} ms during a {} KB paste, kill guard, {alerts} alert(s) at boundaries",
+        body.len() / 1000
+    );
+    h.assert_alive("pane environment");
+    h.quit();
 }

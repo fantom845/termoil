@@ -12,7 +12,7 @@ cargo build --release # release binary at target/release/termoil
 
 ```bash
 cargo test                                                             # unit tests
-cargo test --release --test stress -- --ignored --test-threads=1      # stress gate (S1 throughput, S3 churn, S4 detection, S5 attach, S6 persistence)
+cargo test --release --test stress -- --ignored --test-threads=1      # stress gate (S1 throughput, S3 churn, S4 detection, S5 attach, S6 persistence, S7 pane environment)
 ```
 
 Stress knobs: `STRESS_SECS` (S1 duration, default 20), `STRESS_CYCLES` (S3 cycles, default 100), `STRESS_FLOOD_PANES` (S1 flooding panes, default 8), `STRESS_PROFILE=ci` (3x latency limits for shared CI runners). Set `TERMOIL_METRICS=<path>` to make termoil write `frame_us`, `echo_us` and `attention` lines to that file. Every release must pass the stress gate before it is tagged.
@@ -35,10 +35,10 @@ Detection: byte scanner (BEL, OSC 9/99/777) + output streak (finished turns) + w
 ```
 
 ### src/main.rs
-Entry point and `App`: panes, selection, attention flags, confirmations, rename buffer, tick counter. `main()` runs the client (no subcommand), `termoil kill`, or the hidden `termoil server`. `pump()` drains PTY output and computes attention, `notify()` writes an OSC 9 notification for newly flagged panes, `handle_key()`/`handle_mouse()` return an `Action`. `q` leaves, `Q`, `x` and `r` need a second press while panes run. Max 16 panes. A client started inside a pane (`TERMOIL_PANE` set) refuses to run.
+Entry point and `App`: panes, selection, attention flags, confirmations, rename buffer, tick counter. `main()` runs the client (no subcommand), `termoil kill`, or the hidden `termoil server`. `pump()` drains PTY output and computes attention, `notify()` writes an OSC 9 notification for newly flagged panes, `handle_key()`/`handle_mouse()` return an `Action`. `q` leaves, `Q`, `x` and `r` need a second press while panes run. Max 16 panes. A client or `termoil kill` started inside a pane (`TERMOIL_PANE` set) refuses to run.
 
 ### src/server.rs
-One loop per tick: `pump()`, then draw the grid with ratatui into an in-memory `Output` (`Viewport::Fixed` at the client's size, never a tty query) or mirror the attached pane, then send the bytes as Output frames. It polls the listener and the client socket with 4 ms (attached), 16 ms (grid) or 50 ms (no client) timeouts. Grid input goes through `InputParser`; attached input goes through `attach::split_input()`. One client at a time: a new client replaces the old one. New panes start in the latest client's working directory; restart keeps a pane's own directory. It checks the peer uid on every connection, removes a stale socket, refuses a second server, and exits when no client is connected and no pane runs.
+One loop per tick: `pump()`, then draw the grid with ratatui into an in-memory `Output` (`Viewport::Fixed` at the client's size, never a tty query) or mirror the attached pane, then send the bytes as Output frames. It polls the listener and the client socket with 4 ms (attached), 16 ms (grid) or 50 ms (no client) timeouts. Grid input goes through `InputParser`; attached input goes through `attach::split_input()`. One client at a time: a new client replaces the old one. New panes start in the latest client's working directory; restart keeps a pane's own directory. It checks the peer uid on every connection, removes a stale socket, refuses a second server, and exits when no client is connected and no pane runs. Alerts for other panes wait until the attached pane's output is outside an escape sequence and a UTF-8 character.
 
 ### src/client.rs
 `run()` connects (or starts the server with `setsid`, stderr to `<socket>.log`), sends Hello, enables raw mode, and relays: one thread reads stdin and sends Input and Resize frames, the main thread writes Output frames to stdout until Exit or EOF. Two threads, so a client that sends a large paste never deadlocks with a server that sends output. `kill()` sends Kill.
@@ -50,13 +50,13 @@ Frames `[tag u8][len u32 BE][payload]`, at most 4 MiB. Hello starts with the pro
 Parses raw client bytes into keys, SGR mouse events and bracketed pastes for the grid. Keeps partial sequences across reads; a lone Esc is emitted when no more input arrives.
 
 ### src/attach.rs
-Attach sequences. `ENTER` clears the screen and scrollback before the pane's `replay()` inside synchronized output; `RESET` turns off input modes on detach and on client exit. `split_input()` finds the detach sequence (`\x00` or its kitty/xterm encodings) and keeps the bytes after it for the grid.
+Attach sequences. `ENTER` clears the screen and scrollback before the pane's `replay()` inside synchronized output; `RESET` turns off input modes on detach and on client exit. `split_input()` finds the detach sequence (`\x00` or its kitty/xterm encodings, with any lock-key bits) outside bracketed paste and keeps the bytes after it for the grid.
 
 ### src/pty.rs
-`Pane` wraps a forked child with a PTY master fd. A reader thread owns a dup of the master fd, waits with `select()` (50 ms timeout, checks a stop flag set in `Drop`) and sends chunks through a bounded `sync_channel` (16 chunks). When the queue is full, the reader keeps reading and joins data into one pending chunk of up to 64 KB before it blocks. `read_available()` processes at most 64 KB per pane per tick, feeds the scanner and the parser, answers DSR (`\x1b[6n`) when not attached, and tracks the output streak: 2 s of output followed by 1.5 s of quiet sets the `finished` signal. `replay()` rebuilds screen, scrollback and input modes (kitty keyboard, modifyOtherKeys, focus reporting, cursor style) for attach. `refresh_branch()` reads the git branch of the foreground process's working directory. Pane sizes are clamped to at least 2x2.
+`Pane` wraps a shell started with `Command` and `pre_exec(setsid, TIOCSCTTY)`, so it gets default signal dispositions. The master and slave are close-on-exec, so no pane inherits another pane's PTY. The master is non-blocking: `write_bytes()` queues input (at most 8 MiB) and each tick writes what the pane accepts, so a pane that does not read cannot block the server. A reader thread owns a dup of the master fd, waits with `select()` (50 ms timeout, checks a stop flag set in `Drop`) and sends chunks through a bounded `sync_channel` (16 chunks). When the queue is full, the reader keeps reading and joins data into one pending chunk of up to 64 KB before it blocks. `read_available()` processes at most 64 KB per pane per tick, feeds the scanner and the parser, answers DSR (`\x1b[6n`) when not attached, and tracks the output streak: 2 s of output followed by 1.5 s of quiet sets the `finished` signal. `replay()` rebuilds screen, scrollback and input modes (kitty keyboard, modifyOtherKeys, focus reporting, cursor style) for attach. `refresh_branch()` reads the git branch of the foreground process's working directory. Pane sizes are clamped to at least 2x2.
 
 ### src/scan.rs
-Byte-level escape sequence scanner. Emits bell, notification (OSC 9/99/777, not OSC 9;4 progress), DSR, focus reporting, kitty keyboard and modifyOtherKeys events. Works across chunk boundaries and bounds OSC/CSI length.
+Byte-level escape sequence scanner. Emits bell, notification (OSC 9/99/777, not OSC 9;4 progress), DSR, focus reporting, kitty keyboard and modifyOtherKeys events. Works across chunk boundaries and bounds OSC/CSI length. `at_boundary()` is true outside escape sequences and multi-byte UTF-8 characters.
 
 ### src/metrics.rs
 Optional timing output for the stress harness, enabled by `TERMOIL_METRICS`.
@@ -69,7 +69,7 @@ Regex patterns for prompts (`[y/n]`, `(yes/no`, `password:`, `Allow?`, `do you w
 
 ## Key Design Decisions
 
-- **PTY via nix/libc, not portable-pty** - portable-pty conflicted with crossterm's raw mode. Direct `fork()`+`openpty()` gives full control.
+- **PTY via nix/libc, not portable-pty** - portable-pty conflicted with crossterm's raw mode. `openpty()` plus `std::process::Command` gives full control. A hand-written `fork()` leaked PTY fds into other panes, kept SIGPIPE ignored and ran unsafe code between fork and exec.
 - **vt100 crate for terminal emulation** - handles cursor positioning, colors, scrollback. Raw string appending produced garbled output.
 - **Server and thin client** - panes must outlive the UI, like tmux sessions. The server renders the grid itself, so the client is a byte relay and the protocol stays small. Hello carries a protocol number, not the package version, so an upgraded client still opens an older server.
 - **Native attach instead of an emulated zoom** - the attached pane writes straight to the real terminal, so scrollback, selection, mouse, paste and key protocols behave as in a plain terminal. The vt100 parser still follows along so the grid and `replay()` stay current.
