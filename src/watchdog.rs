@@ -8,16 +8,16 @@ pub struct Watchdog {
 impl Watchdog {
     pub fn new() -> Self {
         let pattern_strs = [
-            r"(?i)\[y/n\]",
-            r"(?i)\(y/n\)",
+            r"(?i)[\[(]\s*y(es)?\s*/\s*n(o)?\b",
             r"(?i)password:",
             r"(?i)allow\?",
             r"(?i)proceed\?",
             r"(?i)continue\?",
             r"(?i)do you want to",
-            r"(?i)are you sure",
-            r"(?i)\[yes/no\]",
-            r"(?i)Esc to cancel",
+            r"(?i)would you like to",
+            r"(?i)\benter\b.{0,12}\b(select|confirm|continue)\b",
+            r"(?i)\besc\b.{0,6}\b(cancel|exit|go back|close)\b",
+            r"(?m)^\s*[❯›>]\s*\d+\.\s",
         ];
 
         let prompt_strs = [
@@ -66,9 +66,14 @@ mod tests {
             "Continue? (y/n)",
             "Password:",
             "Allow?",
-            "Are you sure you want to delete this?",
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
             "Apply changes? [yes/no]",
             " Esc to cancel · Tab to amend",
+            "  Trust this folder?\n  ↑↓ navigate · Enter select · Esc exit\n\n   ❯ Trust and continue\n     Exit",
+            "› 1. Update now\n  2. Skip\n\n  Press enter to continue",
+            "  Press t to trust all; enter to review hooks; esc to close",
+            " Do you want to make this edit?\n ❯ 1. Yes\n   2. No",
+            "Would you like to run the following command?",
         ];
         for prompt in prompts {
             assert!(dog.needs_attention("", prompt), "missed: {prompt}");
@@ -79,6 +84,13 @@ mod tests {
     fn ignores_normal_output() {
         let dog = Watchdog::new();
         assert!(!dog.needs_attention("", "Compiling termoil v0.1.2\nFinished"));
+        assert!(!dog.needs_attention(
+            "",
+            "Are you sure this is the right file? I checked it twice."
+        ));
+        let claude_idle = "────────\n❯ Try \"how do I log an error?\"\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)";
+        assert!(!dog.needs_attention("", claude_idle));
+        assert!(!dog.needs_attention("", "✻ Thinking… (12s · esc to interrupt)"));
     }
 
     #[test]

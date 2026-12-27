@@ -12,7 +12,7 @@ cargo build --release # release binary at target/release/termoil
 
 ```bash
 cargo test                                                             # unit tests
-cargo test --release --test stress -- --ignored --test-threads=1      # stress gate (S1 throughput, S3 churn, S4 detection)
+cargo test --release --test stress -- --ignored --test-threads=1      # stress gate (S1 throughput, S3 churn, S4 detection, S5 attach, S6 persistence, S7 pane environment)
 ```
 
 Stress knobs: `STRESS_SECS` (S1 duration, default 20), `STRESS_CYCLES` (S3 cycles, default 100), `STRESS_FLOOD_PANES` (S1 flooding panes, default 8), `STRESS_PROFILE=ci` (3x latency limits for shared CI runners). Set `TERMOIL_METRICS=<path>` to make termoil write `frame_us`, `echo_us` and `attention` lines to that file. Every release must pass the stress gate before it is tagged.
@@ -23,40 +23,66 @@ Releases use cargo-dist. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.
 
 termoil is a terminal multiplexer/dashboard for monitoring multiple AI coding agents. It spawns shell subprocesses via PTY, emulates their terminal output, and alerts when agents need user input.
 
+A background server (`termoil server`, started by the first `termoil`) owns the panes. `termoil` is a thin client: it puts the terminal in raw mode and relays bytes over a Unix socket. Panes keep running when the client leaves or dies.
+
 **Data flow:**
 ```
-Input:     crossterm events → xterm escape sequences → PTY master fd
-Output:    PTY read thread → mpsc channel → vt100 parser → ratatui frame buffer
-Detection: vt100 screen → watchdog regex near cursor → attention flag → blinking border
+Client:    stdin raw bytes → Input frames → server;  Output frames → stdout
+Grid:      PTY read thread → mpsc channel → vt100 parser → ratatui frame buffer → Output frames
+Attached:  PTY read thread → mpsc channel → raw bytes in Output frames (and the vt100 parser)
+           Input bytes → PTY master fd (Ctrl+Space detaches)
+Detection: byte scanner (BEL, OSC 9/99/777) + output streak (finished turns) + watchdog regex near cursor → attention flag
 ```
 
 ### src/main.rs
-Entry point. Owns `App` struct which holds all state: panes, selection, zoom, watchdog, attention flags, tick counter. Runs the 16ms event loop that drains PTY output, draws UI, and routes keyboard/mouse input. Handles terminal resize events by propagating new dimensions to all PTY panes.
+Entry point and `App`: panes, selection, attention flags, confirmations, rename buffer, tick counter. `main()` runs the client (no subcommand), `termoil kill`, or the hidden `termoil server`. `pump()` drains PTY output and computes attention, `notify()` writes an OSC 9 notification for newly flagged panes, `handle_key()`/`handle_mouse()` return an `Action`. `q` leaves, `Q`, `x` and `r` need a second press while panes run. Max 16 panes. A client or `termoil kill` started inside a pane (`TERMOIL_PANE` set) refuses to run.
+
+### src/server.rs
+One loop per tick: `pump()`, then draw the grid with ratatui into an in-memory `Output` (`Viewport::Fixed` at the client's size, never a tty query) or mirror the attached pane, then send the bytes as Output frames. It polls the listener and the client socket with 4 ms (attached), 16 ms (grid) or 50 ms (no client) timeouts. Grid input goes through `InputParser`; attached input goes through `attach::split_input()`. One client at a time: a new client replaces the old one. New panes start in the latest client's working directory; restart keeps a pane's own directory. It checks the peer uid on every connection, removes a stale socket, refuses a second server, and exits when no client is connected and no pane runs. Alerts for other panes wait until the attached pane's output is outside an escape sequence and a UTF-8 character.
+
+### src/client.rs
+`run()` connects (or starts the server with `setsid`, stderr to `<socket>.log`), sends Hello, enables raw mode, and relays: one thread reads stdin and sends Input and Resize frames, the main thread writes Output frames to stdout until Exit or EOF. Two threads, so a client that sends a large paste never deadlocks with a server that sends output. `kill()` sends Kill.
+
+### src/proto.rs
+Frames `[tag u8][len u32 BE][payload]`, at most 4 MiB. Hello starts with the protocol number (u16), so any server version can read it, then the size and the client's working directory. Socket path from `TERMOIL_SOCKET`, else `/tmp/termoil-<uid>/default.sock` (not `$TMPDIR`, which SSH sessions do not set); the directory must be owned by the user, not a symlink, mode 700. `peer_uid()` uses `getpeereid` (macOS) or `SO_PEERCRED` (Linux).
+
+### src/input.rs
+Parses raw client bytes into keys, SGR mouse events and bracketed pastes for the grid. Keeps partial sequences across reads; a lone Esc is emitted when no more input arrives.
+
+### src/attach.rs
+Attach sequences. `ENTER` clears the screen and scrollback before the pane's `replay()` inside synchronized output; `RESET` turns off input modes on detach and on client exit. `split_input()` finds the detach sequence (`\x00` or its kitty/xterm encodings, with any lock-key bits) outside bracketed paste and keeps the bytes after it for the grid.
 
 ### src/pty.rs
-`Pane` struct wraps a forked child process with a PTY master fd. A background thread owns a dup of the master fd, waits with `select()` (50 ms timeout, checks a stop flag set in `Drop`) and sends chunks through a bounded `mpsc::sync_channel` (16 chunks). `read_available()` processes at most 64 KB per pane per tick, feeds chunks to the `vt100::Parser`, detects DSR cursor queries (`\x1b[6n`) across chunk boundaries using a 3-byte tail buffer, and responds with real cursor position. Pane sizes are clamped to at least 2x2. `reap_exited_children()` reaps all exited children with `waitpid(-1, WNOHANG)` once per tick.
+`Pane` wraps a shell started with `Command` and `pre_exec(setsid, TIOCSCTTY)`, so it gets default signal dispositions. The master and slave are close-on-exec, so no pane inherits another pane's PTY. The master is non-blocking: `write_bytes()` queues input (at most 8 MiB) and each tick writes what the pane accepts, so a pane that does not read cannot block the server. A reader thread owns a dup of the master fd, waits with `select()` (50 ms timeout, checks a stop flag set in `Drop`) and sends chunks through a bounded `sync_channel` (16 chunks). When the queue is full, the reader keeps reading and joins data into one pending chunk of up to 64 KB before it blocks. `read_available()` processes at most 64 KB per pane per tick, feeds the scanner and the parser, answers DSR (`\x1b[6n`) when not attached, and tracks the output streak: 2 s of output followed by 1.5 s of quiet sets the `finished` signal. `replay()` rebuilds screen, scrollback and input modes (kitty keyboard, modifyOtherKeys, focus reporting, cursor style) for attach. `refresh_branch()` reads the git branch of the foreground process's working directory. Pane sizes are clamped to at least 2x2.
+
+### src/scan.rs
+Byte-level escape sequence scanner. Emits bell, notification (OSC 9/99/777, not OSC 9;4 progress), DSR, focus reporting, kitty keyboard and modifyOtherKeys events. Works across chunk boundaries and bounds OSC/CSI length. `at_boundary()` is true outside escape sequences and multi-byte UTF-8 characters.
 
 ### src/metrics.rs
 Optional timing output for the stress harness, enabled by `TERMOIL_METRICS`.
 
 ### src/ui.rs
-Rendering layer. `draw()` dispatches to `draw_grid()` or `draw_zoomed()`, then draws a one-line status bar with key hints and attention queue summary. Grid layout is computed by `grid_dimensions()` (1→1x1, 2→1x2, 3-4→2x2, 5-6→2x3, 7-9→3x3). Pane content is rendered cell-by-cell from vt100 to ratatui buffer preserving colors/attributes via `render_pane_cells()`. Color constants: `CYAN` (accent/titles/selection), `ALERT`/`ALERT_DIM` (blinking red), `DIM` (unselected), `BG` (background), `STATUS_BG` (status line).
+Rendering layer. Header bar (version, pane count, attention queue), pane grid, footer (confirm prompt, rename prompt, message or key hints). Grid layout comes from `grid_dimensions()`: columns = ceil(sqrt(n)), rows = ceil(n / columns). Pane titles show number, name or program label, git branch, and state (working, idle, waiting: reason, exited N). Pane content is copied cell by cell from vt100 to the ratatui buffer.
 
 ### src/watchdog.rs
-`Watchdog` holds compiled regex patterns for attention triggers (`[y/n]`, `password:`, `do you want to`, etc.) and shell prompt patterns (`➜`, `$`, `%`, `user@`). `needs_attention()` checks lines near the cursor but suppresses if the cursor line itself is a shell prompt (avoids false positives from old output).
+Regex patterns for prompts (`[y/n]`, `(yes/no`, `password:`, `Allow?`, `do you want to`, `would you like to`) and for selection menus (`Enter to select/confirm/continue`, `Esc to cancel/exit/go back/close`, `❯ 1.`), plus shell prompts. `needs_attention()` checks the cursor line and the 15 lines above it, and is suppressed when the cursor line is a shell prompt. `pump()` runs it only after the pane has been quiet for 500 ms; a matched prompt stays flagged through redraws until a quiet screen no longer shows it, and `a` dismisses it until then.
 
 ## Key Design Decisions
 
-- **PTY via nix/libc, not portable-pty** - portable-pty conflicted with crossterm's raw mode. Direct `fork()`+`openpty()` gives full control.
+- **PTY via nix/libc, not portable-pty** - portable-pty conflicted with crossterm's raw mode. `openpty()` plus `std::process::Command` gives full control. A hand-written `fork()` leaked PTY fds into other panes, kept SIGPIPE ignored and ran unsafe code between fork and exec.
 - **vt100 crate for terminal emulation** - handles cursor positioning, colors, scrollback. Raw string appending produced garbled output.
+- **Server and thin client** - panes must outlive the UI, like tmux sessions. The server renders the grid itself, so the client is a byte relay and the protocol stays small. Hello carries a protocol number, not the package version, so an upgraded client still opens an older server.
+- **Native attach instead of an emulated zoom** - the attached pane writes straight to the real terminal, so scrollback, selection, mouse, paste and key protocols behave as in a plain terminal. The vt100 parser still follows along so the grid and `replay()` stay current.
 - **Default termios on the PTY slave (ECHO on)** - like every terminal emulator. Turning ECHO off hid typed input in bash/readline and in canonical-mode prompts (`read`, Python `input()`). Apps that query the cursor do so in raw mode, so DSR replies are not echoed.
 - **Reader thread owns a dup of the master fd and never blocks in `read()` during `close()`** - on macOS, `close()` of a PTY master blocks while another thread is in `read()` on it, which hung termoil on quit in an unkillable state.
-- **Bounded queue + per-tick byte budget** - an unbounded drain livelocked the UI under `yes`-style floods; the bounded queue applies normal PTY backpressure to the child.
-- **Minimum pane size 2x2** - vt100 0.15.2 panics on 1-row grids (u16 underflow in `col_wrap`), and a parser that was ever 1 row stays broken.
-- **Watchdog skipped while zoomed** - performance optimization; user is already looking at the pane.
-- **Cell-by-cell rendering** - copies vt100 cells directly to ratatui buffer instead of using `Paragraph` widget. Required for accurate color/attribute reproduction.
+- **Bounded queue + per-tick byte budget + read coalescing** - an unbounded drain livelocked the UI under `yes`-style floods; the bounded queue applies normal PTY backpressure to the child. Without coalescing, small reads filled the 16-chunk queue and throughput fell to about 40 KB/s.
+- **macOS PTY throughput is newline-bound** - the kernel tty layer moves `yes` output at about 0.2 MB/s even to a bare reader, 100-character lines at about 5 MB/s, and output without newlines at about 17 MB/s. Throughput tests use long lines.
+- **Finished-turn detection from output streaks** - agents animate a spinner while they work, so a long streak followed by quiet means the turn ended. A resize resets the streak, because redraws after a resize are not work.
+- **Watchdog only on quiet panes** - streaming text that contains prompt words is not a prompt.
+- **Menu hints as prompts** - Kimi, Codex and Cursor Agent show trust and approval menus with hint lines (`Enter select`, `Press enter to confirm`) far above a cursor parked at the bottom-right corner, so the watchdog reads 15 lines above the cursor.
+- **Minimum pane size 2x2** - vt100 0.15.2 panics on 1-row grids (u16 underflow in `col_wrap`), and a parser that was ever 1 row stays broken. Its `visible_rows()` also panics when the scrollback offset exceeds the row count, so `replay()` grows the parser while it reads scrollback.
 
 ## Keybindings
 
-Grid view: `n` spawn, `x` close, `r` restart, arrows navigate, `1-9` open pane, `]`/`[` cycle attention queue, `a` acknowledge attention, `Enter` zoom, `q` quit.
-Zoomed: `Ctrl+Space` exit zoom, `F2` toggle mouse capture. All other keys pass through to child PTY.
+Grid view: `n` spawn, `Enter`/`1-9`/double-click attach, arrows/hjkl/Tab select, `,` rename, `]`/`[` cycle attention queue, `a` dismiss, `xx` close, `rr` restart, `q` leave (panes keep running), `QQ` stop everything. `termoil kill` also stops everything.
+Attached: `Ctrl+Space` detach. All other input passes through to the pane.

@@ -4,11 +4,14 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const CTRL_SPACE: &[u8] = b"\x00";
+const KITTY_CTRL_SPACE: &[u8] = b"\x1b[32;5u";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 struct Limits {
     frame_p95_ms: f64,
@@ -42,19 +45,58 @@ fn sleep_ms(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
 }
 
+struct Recorder {
+    parser: vt100::Parser,
+    raw: Vec<u8>,
+}
+
 struct Harness {
     child: Child,
     master: File,
     dir: PathBuf,
+    server: u32,
+    panes: usize,
+    selected: usize,
+    recorder: Option<Arc<Mutex<Recorder>>>,
 }
 
 impl Harness {
     fn start(name: &str, rows: u16, cols: u16) -> Self {
+        Self::launch(name, rows, cols, false)
+    }
+
+    fn recording(name: &str, rows: u16, cols: u16) -> Self {
+        Self::launch(name, rows, cols, true)
+    }
+
+    fn launch(name: &str, rows: u16, cols: u16, record: bool) -> Self {
         let dir =
             std::env::temp_dir().join(format!("termoil-stress-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create stress dir");
+        fs::write(dir.join(".inputrc"), "set enable-bracketed-paste off\n").expect("write inputrc");
+        Self::open(dir.clone(), rows, cols, record, None, &dir)
+    }
 
+    fn another_client(&self, rows: u16, cols: u16) -> Self {
+        Self::open(
+            self.dir.clone(),
+            rows,
+            cols,
+            true,
+            Some(self.server),
+            &self.dir,
+        )
+    }
+
+    fn open(
+        dir: PathBuf,
+        rows: u16,
+        cols: u16,
+        record: bool,
+        server: Option<u32>,
+        cwd: &Path,
+    ) -> Self {
         let size = Winsize {
             ws_row: rows,
             ws_col: cols,
@@ -62,10 +104,13 @@ impl Harness {
             ws_ypixel: 0,
         };
         let pty = openpty(&size, None).expect("openpty");
+        let rc = unsafe { libc::fcntl(pty.master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(rc, 0, "set close-on-exec on the harness master");
         let slave = pty.slave;
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_termoil"));
-        cmd.env_clear()
+        cmd.current_dir(cwd)
+            .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &dir)
             .env("SHELL", "/bin/bash")
@@ -75,6 +120,7 @@ impl Harness {
             .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
             .env("RUST_BACKTRACE", "1")
             .env("TERMOIL_METRICS", dir.join("metrics.txt"))
+            .env("TERMOIL_SOCKET", socket_path(&dir))
             .stdin(Stdio::from(slave.try_clone().expect("dup slave")))
             .stdout(Stdio::from(slave.try_clone().expect("dup slave")))
             .stderr(Stdio::from(slave));
@@ -95,20 +141,93 @@ impl Harness {
         let master = File::from(pty.master);
         let mut reader = master.try_clone().expect("clone master");
         let mut output_log = File::create(dir.join("output.log")).expect("create output log");
+        let recorder = record.then(|| {
+            Arc::new(Mutex::new(Recorder {
+                parser: vt100::Parser::new(rows, cols, 5000),
+                raw: Vec::new(),
+            }))
+        });
+        let sink = recorder.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 65536];
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 let tail = &buf[n.saturating_sub(4096)..n];
                 let _ = output_log.write_all(tail);
+                if let Some(sink) = &sink {
+                    let mut rec = sink.lock().expect("recorder lock");
+                    rec.parser.process(&buf[..n]);
+                    rec.raw.extend_from_slice(&buf[..n]);
+                }
             }
         });
 
         sleep_ms(500);
-        Self { child, master, dir }
+        let server = server.unwrap_or_else(|| wait_for_server(child.id()));
+        Self {
+            child,
+            master,
+            dir,
+            server,
+            panes: 0,
+            selected: 0,
+            recorder,
+        }
     }
 
-    fn pid(&self) -> u32 {
-        self.child.id()
+    fn recorder(&self) -> &Arc<Mutex<Recorder>> {
+        self.recorder.as_ref().expect("harness is not recording")
+    }
+
+    fn raw_len(&self) -> usize {
+        self.recorder().lock().expect("recorder lock").raw.len()
+    }
+
+    fn raw_since(&self, offset: usize) -> String {
+        let rec = self.recorder().lock().expect("recorder lock");
+        String::from_utf8_lossy(&rec.raw[offset..]).into_owned()
+    }
+
+    fn wait_screen(&self, what: &str, within_ms: u64, check: impl Fn(&vt100::Screen) -> bool) {
+        let deadline = Instant::now() + Duration::from_millis(within_ms);
+        loop {
+            {
+                let rec = self.recorder().lock().expect("recorder lock");
+                if check(rec.parser.screen()) {
+                    return;
+                }
+                if Instant::now() > deadline {
+                    panic!("{what}: screen was\n{}", rec.parser.screen().contents());
+                }
+            }
+            sleep_ms(50);
+        }
+    }
+
+    fn screen<T>(&self, read: impl Fn(&vt100::Screen) -> T) -> T {
+        read(
+            self.recorder()
+                .lock()
+                .expect("recorder lock")
+                .parser
+                .screen(),
+        )
+    }
+
+    fn attach(&mut self, pane: usize) {
+        assert!(
+            pane >= 1 && pane <= self.panes,
+            "pane {pane} of {}",
+            self.panes
+        );
+        let target = pane - 1;
+        let tabs = (target + self.panes - self.selected) % self.panes;
+        self.send(&b"\t".repeat(tabs));
+        self.send(b"\r");
+        self.selected = target;
+    }
+
+    fn server(&self) -> u32 {
+        self.server
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -121,10 +240,12 @@ impl Harness {
             self.send(b"n");
             sleep_ms(300);
         }
+        self.panes += count;
+        self.selected = self.panes - 1;
     }
 
     fn run_in_pane(&mut self, pane: usize, command: &str) {
-        self.send(pane.to_string().as_bytes());
+        self.attach(pane);
         sleep_ms(150);
         self.send(command.as_bytes());
         self.send(b"\r");
@@ -148,6 +269,12 @@ impl Harness {
         };
         let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
         assert_eq!(rc, 0, "resize outer pty");
+        if let Some(rec) = &self.recorder {
+            rec.lock()
+                .expect("recorder lock")
+                .parser
+                .set_size(rows, cols);
+        }
     }
 
     fn assert_alive(&mut self, context: &str) {
@@ -156,23 +283,70 @@ impl Harness {
         }
     }
 
-    fn quit(mut self) -> Metrics {
-        self.send(b"q");
+    fn wait_exit(&mut self, context: &str) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = self.child.try_wait().expect("try_wait") {
-                assert!(status.success(), "termoil exit status: {status}");
-                break;
+                return status;
             }
             if Instant::now() > deadline {
                 let _ = self.child.kill();
-                panic!("termoil did not quit within 10 s");
+                panic!("termoil did not exit within 10 s after {context}");
             }
             sleep_ms(50);
         }
+    }
+
+    fn leave(mut self) -> String {
+        let before = self.raw_len();
+        self.send(b"q");
+        let status = self.wait_exit("q");
+        assert!(status.success(), "termoil exit status after q: {status}");
+        sleep_ms(300);
+        self.raw_since(before)
+    }
+
+    fn quit(mut self) -> Metrics {
+        self.send(b"QQ");
+        let status = self.wait_exit("QQ");
+        assert!(status.success(), "termoil exit status: {status}");
+        wait_gone(self.server, "server after QQ");
         let metrics = Metrics::read(&self.dir.join("metrics.txt"));
         let _ = fs::remove_dir_all(&self.dir);
         metrics
+    }
+}
+
+fn socket_path(dir: &Path) -> PathBuf {
+    dir.join("sock").join("termoil.sock")
+}
+
+fn alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+fn wait_gone(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "{what} (pid {pid}) still runs");
+        sleep_ms(50);
+    }
+}
+
+fn wait_for_server(client: u32) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(info) = children_of(client)
+            .into_iter()
+            .find(|c| c.command.ends_with(" server"))
+        {
+            return info.pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "client {client} started no server"
+        );
+        sleep_ms(50);
     }
 }
 
@@ -335,9 +509,9 @@ fn s1_throughput() {
         h.assert_alive("grid flood");
         sleep_ms(500);
     }
-    let rss_mid = rss_kb(h.pid());
+    let rss_mid = rss_kb(h.server());
 
-    h.send(b"9");
+    h.attach(9);
     sleep_ms(200);
     let type_until = started + Duration::from_secs(secs);
     while Instant::now() < type_until {
@@ -347,9 +521,9 @@ fn s1_throughput() {
     h.send(CTRL_SPACE);
     sleep_ms(200);
     h.assert_alive("typing under load");
-    let rss_end = rss_kb(h.pid());
+    let rss_end = rss_kb(h.server());
 
-    let pid = h.pid();
+    let pid = h.server();
     let dir_name = h.dir.display().to_string();
     let metrics = h.quit();
     let leftovers = lingering(&[marker, &dir_name], Duration::from_secs(5));
@@ -396,7 +570,7 @@ fn s3_churn() {
     h.spawn_panes(9);
     sleep_ms(1000);
 
-    let pid = h.pid();
+    let pid = h.server();
     let baseline_fds = open_fd_count(pid);
     let baseline_children = children_of(pid).len();
     assert_eq!(baseline_children, 9, "expected 9 shells at start");
@@ -406,11 +580,11 @@ fn s3_churn() {
     for cycle in 0..cycles as usize {
         h.send(arrows[cycle % arrows.len()]);
         sleep_ms(20);
-        h.send(b"x");
+        h.send(b"xx");
         sleep_ms(30);
         h.send(b"n");
         sleep_ms(60);
-        h.send(b"r");
+        h.send(b"rr");
         sleep_ms(60);
         if cycle % 5 == 0 {
             let (rows, cols) = sizes[(cycle / 5) % sizes.len()];
@@ -442,83 +616,681 @@ fn s3_churn() {
     );
 }
 
+struct DetectCase {
+    script: &'static str,
+    flagged: bool,
+    extra_ms: u128,
+}
+
+const STAMP: &str = "STAMP";
+
+const DETECT_CASES: [DetectCase; 14] = [
+    DetectCase {
+        script: "sleep 2\nSTAMP\nprintf '%s' 'Do you want to proceed? '\nread answer\n",
+        flagged: true,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nSTAMP\nprintf '%s' 'Overwrite existing file? [Y/n] '\nread answer\n",
+        flagged: true,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nSTAMP\nprintf '%s' 'Allow? '\nread answer\n",
+        flagged: true,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nSTAMP\nprintf '%s' ' Esc to cancel'\nread answer\n",
+        flagged: true,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nSTAMP\nprintf '\\a'\nsleep 600\n",
+        flagged: true,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nSTAMP\nprintf '\\033]9;Build finished\\033\\\\'\nsleep 600\n",
+        flagged: true,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nSTAMP\nprintf '\\033]777;notify;Claude;Needs approval\\a'\nsleep 600\n",
+        flagged: true,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nfor i in $(seq 1 30); do echo \"working $i\"; sleep 0.1; done\nSTAMP\nread answer\n",
+        flagged: true,
+        extra_ms: 1500,
+    },
+    DetectCase {
+        script: "sleep 2\nprintf 'Do you want to proceed? [y/n] y\\n'\nsleep 0.2\n",
+        flagged: false,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nfor i in $(seq 1 2000); do echo \"Compiling crate $i of 2000\"; done\nsleep 600\n",
+        flagged: false,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nprintf '\\033]0;agent title\\a'\nsleep 600\n",
+        flagged: false,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nprintf '\\033]9;4;1;50\\033\\\\'\nsleep 600\n",
+        flagged: false,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nfor i in 1 2 3 4 5; do echo \"step $i\"; sleep 0.1; done\nread answer\n",
+        flagged: false,
+        extra_ms: 0,
+    },
+    DetectCase {
+        script: "sleep 2\nwhile :; do echo 'Are you sure? Do you want to see more? [y/n]'; sleep 0.1; done\n",
+        flagged: false,
+        extra_ms: 0,
+    },
+];
+
 #[test]
 #[ignore]
 fn s4_detection() {
     let limits = limits();
     let mut h = Harness::start("s4", 50, 200);
-    h.spawn_panes(6);
+    h.spawn_panes(DETECT_CASES.len());
 
     let stamp = "perl -MTime::HiRes=time -e 'printf(\"%d\\n\", time()*1000)'";
-    let prompts = [
-        "Do you want to proceed? ",
-        "Overwrite existing file? [Y/n] ",
-        "Allow? ",
-        " Esc to cancel",
-    ];
-    for (i, prompt) in prompts.iter().enumerate() {
-        let script = h.write_script(
-            &format!("agent{i}.sh"),
-            &format!(
-                "sleep 2\n{stamp} > {dir}/printed{i}\nprintf '%s' '{prompt}'\nread answer\n",
-                dir = h.dir.display()
-            ),
-        );
+    for (i, case) in DETECT_CASES.iter().enumerate() {
+        let body = case
+            .script
+            .replace(STAMP, &format!("{stamp} > {}/printed{i}", h.dir.display()));
+        let script = h.write_script(&format!("case{i}.sh"), &body);
         h.run_in_pane(i + 1, &format!("bash {}", script.display()));
     }
-    let decoy_answered = h.write_script(
-        "decoy_answered.sh",
-        "sleep 2\nprintf 'Do you want to proceed? [y/n] y\\n'\nsleep 0.2\n",
-    );
-    h.run_in_pane(5, &format!("bash {}", decoy_answered.display()));
-    let decoy_output = h.write_script(
-        "decoy_output.sh",
-        "sleep 2\nfor i in $(seq 1 2000); do echo \"Compiling crate $i of 2000\"; done\nsleep 30\n",
-    );
-    h.run_in_pane(6, &format!("bash {}", decoy_output.display()));
 
-    sleep_ms(6000);
+    sleep_ms(8000);
     h.assert_alive("detection");
     let dir = h.dir.clone();
-    let printed: Vec<u128> = (0..prompts.len())
+    let printed: Vec<Option<u128>> = (0..DETECT_CASES.len())
         .map(|i| {
             fs::read_to_string(dir.join(format!("printed{i}")))
-                .expect("printed timestamp")
-                .trim()
-                .parse()
-                .expect("timestamp")
+                .ok()
+                .map(|t| t.trim().parse().expect("timestamp"))
         })
         .collect();
     let metrics = h.quit();
 
-    for (i, printed_ms) in printed.iter().enumerate() {
-        let flagged = metrics
+    for (i, case) in DETECT_CASES.iter().enumerate() {
+        let flagged_ms = metrics
             .attention
             .iter()
             .find(|(pane, _)| *pane == i)
             .map(|(_, ms)| *ms);
-        let flagged_ms = flagged.unwrap_or_else(|| panic!("pane {} prompt not flagged", i + 1));
-        let latency = flagged_ms.saturating_sub(*printed_ms);
+        if !case.flagged {
+            assert!(
+                flagged_ms.is_none(),
+                "false alert on pane {}: {:?}",
+                i + 1,
+                case.script
+            );
+            continue;
+        }
+        let printed_ms = printed[i].unwrap_or_else(|| panic!("pane {} did not stamp", i + 1));
+        let flagged_ms =
+            flagged_ms.unwrap_or_else(|| panic!("pane {} not flagged: {:?}", i + 1, case.script));
+        let latency = flagged_ms.saturating_sub(printed_ms);
         println!("S4 pane={} flagged_after={latency}ms", i + 1);
         assert!(
-            flagged_ms + 50 >= *printed_ms,
-            "pane {} flagged before its prompt appeared",
+            flagged_ms + 50 >= printed_ms,
+            "pane {} flagged before its signal",
             i + 1
         );
         assert!(
-            latency <= limits.detect_ms,
+            latency <= limits.detect_ms + case.extra_ms,
             "pane {} detect {latency} ms",
             i + 1
         );
     }
-    let false_alerts: Vec<usize> = metrics
-        .attention
-        .iter()
-        .filter(|(pane, _)| *pane >= prompts.len())
-        .map(|(pane, _)| pane + 1)
-        .collect();
+}
+
+fn grid_visible(screen: &vt100::Screen) -> bool {
+    let header = screen.contents_between(0, 0, 0, screen.size().1);
+    header.contains("termoil") && header.contains(VERSION)
+}
+
+#[test]
+#[ignore]
+fn s5_attach_fidelity() {
+    let (rows, cols) = (40, 120);
+    let mut h = Harness::recording("s5a", rows, cols);
+    h.spawn_panes(2);
+    h.wait_screen("grid", 3000, grid_visible);
+
+    h.send(b"\x1b[200~xxqq\x1b[201~");
+    h.wait_screen("paste ignored in grid", 3000, |s| {
+        s.contents().contains("Paste ignored")
+    });
+    h.assert_alive("paste in grid");
     assert!(
-        false_alerts.is_empty(),
-        "false alerts on panes {false_alerts:?}"
+        h.screen(|s| s.contents().contains(" 2 panes ")),
+        "paste changed the panes"
     );
+
+    h.run_in_pane(1, "seq 1 300");
+    h.wait_screen("grid after seq", 3000, grid_visible);
+    sleep_ms(300);
+
+    let before = h.raw_len();
+    h.attach(1);
+    h.wait_screen("attached pane 1", 3000, |s| {
+        !grid_visible(s) && s.contents().contains("300") && !s.bracketed_paste()
+    });
+    let replay = h.raw_since(before);
+    assert!(replay.contains("150"), "replay lacks scrollback line 150");
+    h.send(b"stty size\r");
+    h.wait_screen("full-size pane", 3000, |s| {
+        s.contents().contains(&format!("{rows} {cols}"))
+    });
+
+    h.send(b"cat -v\r");
+    sleep_ms(300);
+    h.send(b"\x1b[200~pasted text\x1b[201~\r");
+    h.wait_screen("bracketed paste passthrough", 3000, |s| {
+        s.contents().contains("^[[200~pasted text^[[201~")
+    });
+    h.send(b"\x03");
+    sleep_ms(200);
+
+    h.send(CTRL_SPACE);
+    h.wait_screen("detach", 3000, grid_visible);
+
+    h.attach(2);
+    h.wait_screen("attached pane 2", 3000, |s| !grid_visible(s));
+    h.send(b"printf '\\033[?2004h\\033[?1h'; echo modes-on; sleep 600\r");
+    h.wait_screen("modes on", 3000, |s| {
+        s.bracketed_paste() && s.application_cursor() && s.contents().contains("modes-on")
+    });
+
+    h.send(CTRL_SPACE);
+    h.wait_screen("detach resets modes", 3000, grid_visible);
+    let app_cursor = h.screen(|s| s.application_cursor());
+    assert!(!app_cursor, "application cursor left on after detach");
+
+    h.attach(2);
+    h.wait_screen("replay restores modes", 3000, |s| {
+        !grid_visible(s) && s.bracketed_paste() && s.application_cursor()
+    });
+
+    h.send(KITTY_CTRL_SPACE);
+    h.wait_screen("kitty Ctrl+Space detaches", 3000, grid_visible);
+    h.assert_alive("attach fidelity");
+    h.quit();
+}
+
+#[test]
+#[ignore]
+fn s5_attached_background() {
+    let mut h = Harness::recording("s5b", 40, 120);
+    h.spawn_panes(3);
+    let drained = h.dir.join("drained");
+    h.run_in_pane(
+        2,
+        &format!(
+            "yes \"$(printf %0100d 0)\" | head -c 20000000; touch {}",
+            drained.display()
+        ),
+    );
+    h.run_in_pane(
+        3,
+        "sleep 3; printf '\\033]9;agent three needs you\\033\\\\'; sleep 600",
+    );
+
+    let before = h.raw_len();
+    let started = Instant::now();
+    h.attach(1);
+    h.wait_screen("attached pane 1", 3000, |s| !grid_visible(s));
+    let deadline = started + Duration::from_secs(30);
+    while !drained.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "pane 2 did not drain while attached"
+        );
+        sleep_ms(100);
+    }
+    let drain_secs = started.elapsed().as_secs_f64();
+    assert!(
+        drain_secs < 20.0,
+        "20 MB took {drain_secs:.1} s while attached"
+    );
+    let notify_deadline = Instant::now() + Duration::from_secs(5);
+    while !h.raw_since(before).contains("agent three needs you") {
+        assert!(
+            Instant::now() < notify_deadline,
+            "no notification for pane 3 while attached"
+        );
+        sleep_ms(100);
+    }
+    let raw = h.raw_since(before);
+    assert!(raw.contains("termoil: pane 3"), "notification names pane 3");
+    assert!(raw.contains('\x07'), "attached notification rings the bell");
+
+    h.send(b"exit\r");
+    h.wait_screen("auto-detach on exit", 5000, |s| {
+        grid_visible(s) && s.contents().contains("exited 0")
+    });
+    println!("S5 drained_20MB_while_attached={drain_secs:.1}s");
+    h.assert_alive("attached background");
+    h.quit();
+}
+
+#[test]
+#[ignore]
+fn s5_focus_events() {
+    let mut h = Harness::recording("s5c", 30, 100);
+    h.spawn_panes(1);
+    let focus = h.dir.join("focus");
+    h.attach(1);
+    h.wait_screen("attached", 3000, |s| !grid_visible(s));
+    h.send(
+        format!(
+            "printf '\\033[?1004h'; stty raw -echo; dd bs=1 count=6 of={} 2>/dev/null; stty sane\r",
+            focus.display()
+        )
+        .as_bytes(),
+    );
+    sleep_ms(1000);
+    h.send(CTRL_SPACE);
+    h.wait_screen("detached", 3000, grid_visible);
+    sleep_ms(300);
+    h.attach(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = fs::read(&focus).unwrap_or_default();
+        if got.len() >= 6 {
+            assert_eq!(got, b"\x1b[O\x1b[I", "focus out then in");
+            break;
+        }
+        assert!(Instant::now() < deadline, "focus events missing: {got:?}");
+        sleep_ms(100);
+    }
+    h.send(CTRL_SPACE);
+    h.assert_alive("focus events");
+    h.quit();
+}
+
+fn read_count(path: &Path) -> u64 {
+    for _ in 0..50 {
+        if let Some(n) = fs::read_to_string(path)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
+            return n;
+        }
+        sleep_ms(10);
+    }
+    panic!("no count in {}", path.display());
+}
+
+#[test]
+#[ignore]
+fn s6_persistence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (rows, cols) = (40, 120);
+    let bin = env!("CARGO_BIN_EXE_termoil");
+    let mut h = Harness::recording("s6", rows, cols);
+    h.spawn_panes(2);
+    h.wait_screen("grid", 3000, grid_visible);
+    let count = h.dir.join("count");
+    h.run_in_pane(
+        1,
+        &format!(
+            "i=0; while :; do i=$((i+1)); echo $i > {}; sleep 0.05; done",
+            count.display()
+        ),
+    );
+    h.run_in_pane(2, "sleep 2; printf '\\033]9;done while away\\033\\\\'");
+    h.send(b",keeper\r");
+    h.wait_screen("renamed", 3000, |s| s.contents().contains("keeper"));
+
+    let server = h.server();
+    let dir = h.dir.clone();
+    let message = h.leave();
+    assert!(
+        message.contains("termoil keeps 2 panes running"),
+        "leave message: {message:?}"
+    );
+    assert!(alive(server), "server stopped when the UI left");
+    let before = read_count(&count);
+    sleep_ms(1000);
+    let after = read_count(&count);
+    assert!(
+        after > before,
+        "pane 1 stopped with no UI open: {before} -> {after}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(dir.join("metrics.txt"))
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l.starts_with("attention 1 "))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "pane 2 was not flagged with no UI open"
+        );
+        sleep_ms(100);
+    }
+
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &dir);
+    (h.panes, h.selected) = (2, 1);
+    h.wait_screen("grid after reconnect", 3000, |s| {
+        grid_visible(s) && s.contents().contains("keeper") && s.contents().contains(" 2 panes ")
+    });
+    h.run_in_pane(2, "echo persisted-$((6*7))");
+    h.child.kill().expect("kill client");
+    let _ = h.child.wait();
+    sleep_ms(500);
+    assert!(alive(server), "server stopped when its client was killed");
+
+    let work = dir.join("work");
+    fs::create_dir_all(&work).expect("create work dir");
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &work);
+    (h.panes, h.selected) = (2, 1);
+    h.wait_screen("grid after client crash", 3000, grid_visible);
+    h.spawn_panes(1);
+    let pane_pwd = dir.join("pane3-pwd");
+    h.run_in_pane(3, &format!("pwd -P > {}", pane_pwd.display()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&pane_pwd).unwrap_or_default().is_empty() {
+        assert!(Instant::now() < deadline, "pane 3 wrote no pwd");
+        sleep_ms(100);
+    }
+    assert_eq!(
+        fs::read_to_string(&pane_pwd).expect("pane 3 pwd").trim(),
+        fs::canonicalize(&work)
+            .expect("canonical work")
+            .to_string_lossy(),
+        "a new pane must start where termoil was opened"
+    );
+    h.attach(2);
+    h.wait_screen("pane 2 kept its output", 3000, |s| {
+        !grid_visible(s) && s.contents().contains("persisted-42")
+    });
+    h.send(format!("{bin}; echo nested-exit-$?\r").as_bytes());
+    h.wait_screen("nested termoil refused", 3000, |s| {
+        s.contents().contains("termoil already runs this pane")
+            && s.contents().contains("nested-exit-1")
+    });
+    h.send(CTRL_SPACE);
+    h.wait_screen("detach", 3000, grid_visible);
+
+    let mut second = h.another_client(rows, cols);
+    (second.panes, second.selected) = (3, 1);
+    second.wait_screen("second terminal shows the grid", 3000, grid_visible);
+    let status = h.wait_exit("takeover");
+    assert!(status.success(), "first client exit status: {status}");
+    sleep_ms(300);
+    assert!(
+        h.raw_since(0)
+            .contains("termoil was opened in another terminal."),
+        "first client got no takeover message"
+    );
+
+    let out = Command::new(bin)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .output()
+        .expect("run termoil kill");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("Stopped termoil and 3 running panes."),
+        "termoil kill printed {text:?}"
+    );
+    let status = second.wait_exit("termoil kill");
+    assert!(status.success(), "second client exit status: {status}");
+    sleep_ms(300);
+    assert!(
+        second
+            .raw_since(0)
+            .contains("termoil was stopped by termoil kill."),
+        "second client got no kill message"
+    );
+    wait_gone(server, "server after termoil kill");
+    let last = read_count(&count);
+    sleep_ms(500);
+    assert_eq!(read_count(&count), last, "pane 1 runs after termoil kill");
+    assert!(!socket_path(&dir).exists(), "socket left behind");
+
+    let out = Command::new(bin)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .output()
+        .expect("run termoil kill again");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("termoil is not running."),
+        "second kill"
+    );
+
+    let open_dir = dir.join("open");
+    fs::create_dir_all(&open_dir).expect("create open dir");
+    fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let out = Command::new(bin)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", open_dir.join("s.sock"))
+        .output()
+        .expect("run termoil kill with an open dir");
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("mode 700"),
+        "socket in a shared directory was accepted"
+    );
+    println!("S6 persistence ok: leave, flag with no UI, client kill, new pane in client cwd, takeover, nested guard, termoil kill");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn pty_masters(pid: u32) -> usize {
+    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
+        return entries
+            .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
+            .filter(|target| target.to_string_lossy().contains("ptmx"))
+            .count();
+    }
+    let out = Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-d", "0-65535"])
+        .output()
+        .expect("run lsof");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains("ptmx"))
+        .count()
+}
+
+fn assert_no_masters(server: u32, count: usize, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let shells = loop {
+        let shells: Vec<u32> = children_of(server)
+            .into_iter()
+            .filter(|c| !c.zombie && c.command.contains("bash"))
+            .map(|c| c.pid)
+            .collect();
+        if shells.len() == count {
+            break shells;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: server has {} pane shells, expected {count}",
+            shells.len()
+        );
+        sleep_ms(100);
+    };
+    for pid in shells {
+        assert_eq!(
+            pty_masters(pid),
+            0,
+            "{context}: pane shell {pid} holds a PTY master"
+        );
+    }
+}
+
+fn wait_text(path: &Path, within_ms: u64, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_millis(within_ms);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if done(&text) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: got {} bytes",
+            path.display(),
+            text.len()
+        );
+        sleep_ms(100);
+    }
+}
+
+fn alerts_at_boundaries(raw: &[u8]) -> usize {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Ground,
+        Escape,
+        Csi,
+        Osc,
+    }
+    let marker = b"\x1b]9;termoil: pane";
+    let mut state = State::Ground;
+    let mut utf8_left = 0u8;
+    let mut seen = 0;
+    for (i, &byte) in raw.iter().enumerate() {
+        if raw[i..].starts_with(marker) {
+            assert!(
+                state == State::Ground && utf8_left == 0,
+                "alert at byte {i} splits a sequence after {:?}",
+                String::from_utf8_lossy(&raw[i.saturating_sub(40)..i])
+            );
+            seen += 1;
+        }
+        state = match (state, byte) {
+            (_, 0x1b) => State::Escape,
+            (State::Ground, _) => {
+                utf8_left = match byte {
+                    0x80..=0xbf => utf8_left.saturating_sub(1),
+                    0xc0..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf7 => 3,
+                    _ => 0,
+                };
+                State::Ground
+            }
+            (State::Escape, b'[') => State::Csi,
+            (State::Escape, b']') => State::Osc,
+            (State::Escape, _) => State::Ground,
+            (State::Csi, 0x40..=0x7e) => State::Ground,
+            (State::Csi, _) => State::Csi,
+            (State::Osc, 0x07) => State::Ground,
+            (State::Osc, _) => State::Osc,
+        };
+    }
+    seen
+}
+
+#[test]
+#[ignore]
+fn s7_pane_environment() {
+    let bin = env!("CARGO_BIN_EXE_termoil");
+    let mut h = Harness::recording("s7", 40, 120);
+    h.spawn_panes(3);
+    h.wait_screen("grid", 3000, grid_visible);
+    let server = h.server();
+    assert_no_masters(server, 3, "3 panes");
+    h.send(b"xx");
+    h.panes -= 1;
+    assert_no_masters(server, 2, "after close");
+    h.spawn_panes(1);
+    h.send(b"rr");
+    sleep_ms(500);
+    assert_no_masters(server, 3, "after restart");
+
+    let pipe = h.dir.join("pipe");
+    h.run_in_pane(
+        1,
+        &format!(
+            "(yes | head -1 >/dev/null; echo ${{PIPESTATUS[0]}}) > {}",
+            pipe.display()
+        ),
+    );
+    let status = wait_text(&pipe, 5000, |t| t.ends_with('\n'));
+    assert_eq!(status.trim(), "141", "yes did not die of SIGPIPE");
+
+    let paste_out = h.dir.join("paste.out");
+    h.attach(1);
+    h.wait_screen("attached pane 1", 3000, |s| !grid_visible(s));
+    h.send(format!("sleep 6; cat > {}\r", paste_out.display()).as_bytes());
+    sleep_ms(300);
+    let body: String = (0..3000)
+        .map(|i| format!("{i:05} {}\n", "x".repeat(93)))
+        .collect();
+    let expected = format!("{body}after-paste\n");
+    let started = Instant::now();
+    h.send(body.as_bytes());
+    h.send(b"after-paste\n\x04");
+    h.send(CTRL_SPACE);
+    h.wait_screen("grid during a paste into a busy pane", 2000, grid_visible);
+    let grid_ms = started.elapsed().as_millis();
+    assert!(grid_ms < 2000, "grid took {grid_ms} ms during a paste");
+    wait_text(&paste_out, 15000, |t| t.len() >= expected.len());
+    let got = fs::read_to_string(&paste_out).expect("read paste output");
+    assert!(
+        got == expected,
+        "paste output differs: {} bytes, expected {}",
+        got.len(),
+        expected.len()
+    );
+
+    let kill_out = h.dir.join("kill.txt");
+    h.run_in_pane(
+        2,
+        &format!(
+            "{bin} kill > {out} 2>&1; echo exit=$? >> {out}",
+            out = kill_out.display()
+        ),
+    );
+    let text = wait_text(&kill_out, 5000, |t| t.contains("exit="));
+    assert!(
+        text.contains("does not run inside a termoil pane") && text.contains("exit=1"),
+        "termoil kill inside a pane printed {text:?}"
+    );
+    assert!(
+        alive(server),
+        "termoil kill inside a pane stopped the server"
+    );
+
+    h.run_in_pane(3, "sleep 3; printf '\\033]9;s7-alert\\033\\\\'; sleep 600");
+    let before = h.raw_len();
+    h.attach(1);
+    h.wait_screen("attached pane 1 for the flood", 3000, |s| !grid_visible(s));
+    h.send(
+        b"end=$((SECONDS+6)); i=0; while [ $SECONDS -lt $end ]; do i=$((i+1)); printf '\\303\\251\\342\\202\\254\\360\\237\\230\\200 line %d \\033]0;t%d\\007\\n' $i $i; done; echo flood-done\r",
+    );
+    h.wait_screen("flood ends", 15000, |s| s.contents().contains("flood-done"));
+    sleep_ms(300);
+    let raw = h.recorder().lock().expect("recorder lock").raw[before..].to_vec();
+    let alerts = alerts_at_boundaries(&raw);
+    assert!(alerts >= 1, "no alert for pane 3 during the flood");
+    assert!(
+        !String::from_utf8_lossy(&raw).contains('\u{FFFD}'),
+        "attached output has broken UTF-8"
+    );
+    h.send(CTRL_SPACE);
+    h.wait_screen("detach after flood", 3000, grid_visible);
+    println!(
+        "S7 pane environment ok: no PTY master leak, SIGPIPE default, grid in {grid_ms} ms during a {} KB paste, kill guard, {alerts} alert(s) at boundaries",
+        body.len() / 1000
+    );
+    h.assert_alive("pane environment");
+    h.quit();
 }

@@ -1,24 +1,29 @@
+mod attach;
+mod client;
+mod input;
 mod metrics;
+mod proto;
 mod pty;
+mod scan;
+mod server;
 mod ui;
 mod watchdog;
 
-use anyhow::Result;
-use clap::Parser;
-use crossterm::{
-    event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEvent, MouseEventKind,
-    },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pty::Pane;
 use ratatui::prelude::*;
-use std::io;
+use std::io::Write;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const UI_POLL_MS: u64 = 16;
+const MAX_PANES: usize = 16;
+const NAME_MAX: usize = 40;
+const BRANCH_REFRESH_TICKS: u64 = 60;
+const CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+const MESSAGE_TTL: Duration = Duration::from_secs(3);
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 #[derive(Parser)]
 #[command(
@@ -26,20 +31,17 @@ const UI_POLL_MS: u64 = 16;
     version,
     about = "Less friction for your multi-agent workflow"
 )]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
 
-fn mouse_modifier_bits(modifiers: KeyModifiers) -> u8 {
-    let mut bits = 0;
-    if modifiers.contains(KeyModifiers::SHIFT) {
-        bits |= 4;
-    }
-    if modifiers.contains(KeyModifiers::ALT) {
-        bits |= 8;
-    }
-    if modifiers.contains(KeyModifiers::CONTROL) {
-        bits |= 16;
-    }
-    bits
+#[derive(Subcommand)]
+enum Command {
+    /// Stop termoil and every pane it runs
+    Kill,
+    #[command(hide = true)]
+    Server,
 }
 
 fn xterm_modifier_param(modifiers: KeyModifiers) -> u8 {
@@ -85,45 +87,40 @@ fn csi_tilde_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
     }
 }
 
-fn encode_xterm_mouse(
-    encoding: vt100::MouseProtocolEncoding,
-    cb: u8,
-    x: u16,
-    y: u16,
-    release: bool,
-) -> Option<Vec<u8>> {
-    match encoding {
-        vt100::MouseProtocolEncoding::Sgr => {
-            let suffix = if release { 'm' } else { 'M' };
-            Some(format!("\x1b[<{};{};{}{}", cb, x, y, suffix).into_bytes())
-        }
-        vt100::MouseProtocolEncoding::Default | vt100::MouseProtocolEncoding::Utf8 => {
-            let cb_enc = cb.checked_add(32)?;
-            let x_enc = u8::try_from(x).ok()?.checked_add(32)?;
-            let y_enc = u8::try_from(y).ok()?.checked_add(32)?;
-            Some(vec![0x1b, b'[', b'M', cb_enc, x_enc, y_enc])
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    Stop,
+    Close,
+    Restart,
 }
 
-fn zoom_inner_size(term_h: u16, term_w: u16) -> (u16, u16) {
-    (
-        term_h.saturating_sub(3).max(1),
-        term_w.saturating_sub(2).max(1),
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    Absent,
+    Waiting,
+    Dismissed,
+}
+
+enum Action {
+    None,
+    Leave,
+    Stop,
+    Attach(usize),
 }
 
 pub struct App {
     pub panes: Vec<Pane>,
     pub selected: usize,
-    pub zoomed: bool,
-    pub mouse_capture_enabled: bool,
     pub watchdog: watchdog::Watchdog,
     pub attention: Vec<bool>,
     pub tick: u64,
-    pub scroll_offset: u16,
+    confirm: Option<(Confirm, Instant)>,
+    message: Option<(String, Instant)>,
     attention_since: Vec<Option<u64>>,
-    acknowledged_generation: Vec<Option<u64>>,
+    prompts: Vec<Prompt>,
+    last_click: Option<(usize, Instant)>,
+    rename: Option<String>,
+    cwd: PathBuf,
     metrics: metrics::Metrics,
 }
 
@@ -132,139 +129,185 @@ impl App {
         Self {
             panes: Vec::new(),
             selected: 0,
-            zoomed: false,
-            mouse_capture_enabled: true,
             watchdog: watchdog::Watchdog::new(),
             attention: Vec::new(),
             tick: 0,
-            scroll_offset: 0,
+            confirm: None,
+            message: None,
             attention_since: Vec::new(),
-            acknowledged_generation: Vec::new(),
+            prompts: Vec::new(),
+            last_click: None,
+            rename: None,
+            cwd: std::env::current_dir().unwrap_or_default(),
             metrics,
         }
     }
 
-    fn spawn_shell(&mut self, rows: u16, cols: u16) -> Result<()> {
-        let pane = Pane::spawn_shell(rows, cols)?;
+    pub fn pending_confirm(&self) -> Option<Confirm> {
+        self.confirm
+            .filter(|(_, at)| at.elapsed() < CONFIRM_WINDOW)
+            .map(|(what, _)| what)
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < MESSAGE_TTL)
+            .map(|(text, _)| text.as_str())
+    }
+
+    pub fn renaming(&self) -> Option<&str> {
+        self.rename.as_deref()
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), Instant::now()));
+    }
+
+    pub fn live_pane_count(&self) -> usize {
+        self.panes.iter().filter(|p| !p.is_exited()).count()
+    }
+
+    fn grid_inner_sizes(term_h: u16, term_w: u16, count: usize) -> Vec<(u16, u16)> {
+        ui::compute_pane_areas(ui::panes_region(Rect::new(0, 0, term_w, term_h)), count)
+            .iter()
+            .map(|a| (a.height.saturating_sub(2), a.width.saturating_sub(2)))
+            .collect()
+    }
+
+    fn spawn_shell(&mut self, term_h: u16, term_w: u16) -> Result<()> {
+        let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len() + 1);
+        let (rows, cols) = sizes.last().copied().unwrap_or((24, 80));
+        let pane = Pane::spawn_shell(rows, cols, &self.cwd)?;
         self.panes.push(pane);
         self.attention.push(false);
         self.attention_since.push(None);
-        self.acknowledged_generation.push(None);
+        self.prompts.push(Prompt::Absent);
         self.selected = self.panes.len() - 1;
+        self.resize_all_to_grid(term_h, term_w);
         Ok(())
     }
 
-    fn read_pty_output(&mut self) {
+    fn pump(&mut self, attached: Option<usize>, mirror: &mut dyn FnMut(&[u8])) -> Vec<usize> {
         self.tick = self.tick.wrapping_add(1);
-        for pane in &mut self.panes {
-            pane.read_available();
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            if attached == Some(i) {
+                pane.read_available(Some(&mut *mirror));
+            } else {
+                pane.read_available(None);
+            }
         }
-        pty::reap_exited_children();
-        for (i, pane) in self.panes.iter().enumerate() {
-            if self.zoomed && i == self.selected {
-                self.attention[i] = false;
-                self.attention_since[i] = None;
-                continue;
+        for i in 0..self.panes.len() {
+            if self.panes[i].take_dropped_input() {
+                self.say(format!(
+                    "Pane {} is not reading its input. termoil dropped the rest of it.",
+                    i + 1
+                ));
             }
-            if !pane.quiet() {
-                continue;
+        }
+        if self.tick % BRANCH_REFRESH_TICKS == 1 {
+            for pane in &mut self.panes {
+                pane.refresh_branch();
             }
-            let raw_attention = self
-                .watchdog
-                .needs_attention(&pane.cursor_line(), &pane.lines_near_cursor());
-            let generation = pane.output_generation();
-            let suppressed =
-                self.acknowledged_generation.get(i).copied().flatten() == Some(generation);
-            let effective_attention = raw_attention && !suppressed;
+        }
+        for (pid, code) in pty::reap_exited_children() {
+            if let Some(pane) = self.panes.iter_mut().find(|p| p.child_pid == pid) {
+                pane.mark_exited(code);
+            }
+        }
+        let mut newly = Vec::new();
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            let watching = attached == Some(i);
+            if watching || pane.is_exited() {
+                pane.clear_signal();
+                self.prompts[i] = Prompt::Absent;
+            } else if pane.quiet() {
+                let shown = self
+                    .watchdog
+                    .needs_attention(&pane.cursor_line(), &pane.lines_near_cursor());
+                self.prompts[i] = match (shown, self.prompts[i]) {
+                    (false, _) => Prompt::Absent,
+                    (true, Prompt::Absent) => Prompt::Waiting,
+                    (true, kept) => kept,
+                };
+            }
+            let needs = pane.signal().is_some() || self.prompts[i] == Prompt::Waiting;
 
-            self.attention[i] = effective_attention;
-            if effective_attention {
+            self.attention[i] = needs;
+            if needs {
                 if self.attention_since[i].is_none() {
                     self.attention_since[i] = Some(self.tick);
                     self.metrics.attention(i);
+                    newly.push(i);
                 }
             } else {
                 self.attention_since[i] = None;
-                if !raw_attention {
-                    self.acknowledged_generation[i] = None;
-                }
             }
         }
+        newly
+    }
+
+    fn notify(&self, newly: &[usize], bell: bool, out: &mut impl Write) {
+        if newly.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        for &i in newly {
+            let pane = &self.panes[i];
+            let reason = pane
+                .signal()
+                .filter(|s| *s != "bell" && !s.is_empty())
+                .map(|s| format!(": {s}"))
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "\x1b]9;termoil: pane {} ({}) needs input{reason}\x1b\\",
+                i + 1,
+                pane.display_name()
+            ));
+        }
+        if bell {
+            text.push('\x07');
+        }
+        let _ = out.write_all(text.as_bytes());
     }
 
     fn resize_all_to_grid(&mut self, term_h: u16, term_w: u16) {
-        if self.panes.is_empty() {
-            return;
-        }
-        let main_h = term_h.saturating_sub(1);
-        let areas = ui::compute_pane_areas(
-            Rect::new(0, 7, term_w, main_h.saturating_sub(7)),
-            self.panes.len(),
-        );
-        for (i, pane) in self.panes.iter_mut().enumerate() {
-            if let Some(area) = areas.get(i) {
-                pane.resize(area.height.saturating_sub(2), area.width.saturating_sub(2));
-            }
+        let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len());
+        for (pane, (rows, cols)) in self.panes.iter_mut().zip(sizes) {
+            pane.resize(rows, cols);
         }
     }
 
-    fn selected_grid_inner_size(&self, term_h: u16, term_w: u16) -> (u16, u16) {
-        if self.panes.is_empty() {
-            return (24, 80);
+    fn close_selected_pane(&mut self, term_h: u16, term_w: u16) {
+        let idx = self.selected;
+        self.panes[idx].terminate();
+        self.panes.remove(idx);
+        self.attention.remove(idx);
+        self.attention_since.remove(idx);
+        self.prompts.remove(idx);
+        if self.selected >= self.panes.len() {
+            self.selected = self.panes.len().saturating_sub(1);
         }
-        let main_h = term_h.saturating_sub(1);
-        let areas = ui::compute_pane_areas(
-            Rect::new(0, 7, term_w, main_h.saturating_sub(7)),
-            self.panes.len(),
-        );
-        if let Some(area) = areas.get(self.selected) {
-            (
-                area.height.saturating_sub(2).max(1),
-                area.width.saturating_sub(2).max(1),
-            )
-        } else {
-            (24, 80)
-        }
-    }
-
-    fn close_selected_pane(&mut self) {
-        if self.panes.is_empty() {
-            return;
-        }
-
-        if let Some(pane) = self.panes.get(self.selected) {
-            pane.terminate();
-        }
-
-        self.panes.remove(self.selected);
-        self.attention.remove(self.selected);
-        self.attention_since.remove(self.selected);
-        self.acknowledged_generation.remove(self.selected);
-
-        if self.panes.is_empty() {
-            self.selected = 0;
-            self.zoomed = false;
-            self.scroll_offset = 0;
-        } else if self.selected >= self.panes.len() {
-            self.selected = self.panes.len() - 1;
-        }
+        self.resize_all_to_grid(term_h, term_w);
+        self.say(format!("Closed pane {}", idx + 1));
     }
 
     fn restart_selected_pane(&mut self, term_h: u16, term_w: u16) {
-        if self.panes.is_empty() {
-            return;
-        }
-
         let idx = self.selected;
-        let (rows, cols) = self.selected_grid_inner_size(term_h, term_w);
-        if let Ok(new_pane) = Pane::spawn_shell(rows, cols) {
-            if let Some(old_pane) = self.panes.get(idx) {
-                old_pane.terminate();
+        let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len());
+        let (rows, cols) = sizes.get(idx).copied().unwrap_or((24, 80));
+        let cwd = self.panes[idx].cwd.clone();
+        match Pane::spawn_shell(rows, cols, &cwd) {
+            Ok(mut new_pane) => {
+                new_pane.name = self.panes[idx].name.take();
+                self.panes[idx].terminate();
+                self.panes[idx] = new_pane;
+                self.attention[idx] = false;
+                self.attention_since[idx] = None;
+                self.prompts[idx] = Prompt::Absent;
+                self.say(format!("Restarted pane {}", idx + 1));
             }
-            self.panes[idx] = new_pane;
-            self.attention[idx] = false;
-            self.attention_since[idx] = None;
-            self.acknowledged_generation[idx] = None;
+            Err(err) => self.say(format!("Restart failed: {err}")),
         }
     }
 
@@ -273,61 +316,39 @@ impl App {
             .attention
             .iter()
             .enumerate()
-            .filter_map(|(idx, needs_attention)| {
-                if !*needs_attention {
-                    return None;
-                }
-                let since = self
-                    .attention_since
-                    .get(idx)
-                    .copied()
-                    .flatten()
-                    .unwrap_or(self.tick);
-                Some((since, idx))
-            })
+            .filter(|(_, needs)| **needs)
+            .map(|(idx, _)| (self.attention_since[idx].unwrap_or(self.tick), idx))
             .collect();
-        queue.sort_by_key(|(since, idx)| (*since, *idx));
+        queue.sort_unstable();
         queue.into_iter().map(|(_, idx)| idx).collect()
     }
 
-    fn focus_next_attention(&mut self) {
+    fn focus_attention(&mut self, forward: bool) {
         let queue = self.attention_queue();
         if queue.is_empty() {
+            self.say("No pane is waiting for input");
             return;
         }
-        if let Some(pos) = queue.iter().position(|&idx| idx == self.selected) {
-            self.selected = queue[(pos + 1) % queue.len()];
-        } else {
-            self.selected = queue[0];
-        }
-    }
-
-    fn focus_prev_attention(&mut self) {
-        let queue = self.attention_queue();
-        if queue.is_empty() {
-            return;
-        }
-        if let Some(pos) = queue.iter().position(|&idx| idx == self.selected) {
-            self.selected = queue[(pos + queue.len() - 1) % queue.len()];
-        } else {
-            self.selected = *queue.last().unwrap_or(&queue[0]);
-        }
+        let len = queue.len();
+        self.selected = match queue.iter().position(|&idx| idx == self.selected) {
+            Some(pos) if forward => queue[(pos + 1) % len],
+            Some(pos) => queue[(pos + len - 1) % len],
+            None if forward => queue[0],
+            None => queue[len - 1],
+        };
     }
 
     fn acknowledge_selected_attention(&mut self) {
-        if self.panes.is_empty() || self.selected >= self.panes.len() {
-            return;
+        let idx = self.selected;
+        if self.prompts[idx] == Prompt::Waiting {
+            self.prompts[idx] = Prompt::Dismissed;
         }
-        let generation = self.panes[self.selected].output_generation();
-        self.acknowledged_generation[self.selected] = Some(generation);
-        self.attention[self.selected] = false;
-        self.attention_since[self.selected] = None;
+        self.panes[idx].clear_signal();
+        self.attention[idx] = false;
+        self.attention_since[idx] = None;
     }
 
     fn navigate(&mut self, direction: KeyCode) {
-        if self.panes.is_empty() {
-            return;
-        }
         let count = self.panes.len();
         let (_rows, cols) = ui::grid_dimensions(count);
         let cur_row = self.selected / cols;
@@ -350,23 +371,142 @@ impl App {
         }
     }
 
-    fn send_key(&mut self, key: KeyCode, modifiers: KeyModifiers) {
-        if self.panes.is_empty() || !self.zoomed {
-            return;
+    fn handle_key(&mut self, key: KeyEvent, term_h: u16, term_w: u16) -> Action {
+        let pending = self.confirm.take();
+        let confirmed = |what: Confirm| matches!(pending, Some((p, at)) if p == what && at.elapsed() < CONFIRM_WINDOW);
+        let has_panes = !self.panes.is_empty();
+        if let Some(buffer) = self.rename.as_mut() {
+            match key.code {
+                KeyCode::Enter => {
+                    let name = buffer.trim().to_string();
+                    self.rename = None;
+                    if let Some(pane) = self.panes.get_mut(self.selected) {
+                        pane.name = (!name.is_empty()).then_some(name);
+                    }
+                }
+                KeyCode::Esc => self.rename = None,
+                KeyCode::Backspace => {
+                    buffer.pop();
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && buffer.chars().count() < NAME_MAX =>
+                {
+                    buffer.push(c);
+                }
+                _ => {}
+            }
+            return Action::None;
         }
-        if let Some(bytes) = encode_key(key, modifiers) {
-            let pane = &mut self.panes[self.selected];
-            self.metrics
-                .key_sent(self.selected, pane.output_generation());
-            let _ = pane.write_bytes(&bytes);
+        match key.code {
+            KeyCode::Char('q') => return Action::Leave,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Action::Leave;
+            }
+            KeyCode::Char('Q') => {
+                if self.live_pane_count() == 0 || confirmed(Confirm::Stop) {
+                    return Action::Stop;
+                }
+                self.confirm = Some((Confirm::Stop, Instant::now()));
+            }
+            KeyCode::Char('n') => {
+                if self.panes.len() >= MAX_PANES {
+                    self.say(format!("termoil shows at most {MAX_PANES} panes"));
+                } else if let Err(err) = self.spawn_shell(term_h, term_w) {
+                    self.say(format!("Could not start a shell: {err}"));
+                }
+            }
+            KeyCode::Char('x') if has_panes => {
+                if self.panes[self.selected].is_exited() || confirmed(Confirm::Close) {
+                    self.close_selected_pane(term_h, term_w);
+                } else {
+                    self.confirm = Some((Confirm::Close, Instant::now()));
+                }
+            }
+            KeyCode::Char('r') if has_panes => {
+                if self.panes[self.selected].is_exited() || confirmed(Confirm::Restart) {
+                    self.restart_selected_pane(term_h, term_w);
+                } else {
+                    self.confirm = Some((Confirm::Restart, Instant::now()));
+                }
+            }
+            KeyCode::Char(',') if has_panes => {
+                self.rename = Some(self.panes[self.selected].name.clone().unwrap_or_default());
+            }
+            KeyCode::Char(']') => self.focus_attention(true),
+            KeyCode::Char('[') => self.focus_attention(false),
+            KeyCode::Char('a') if has_panes => self.acknowledge_selected_attention(),
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as u8 - b'1') as usize;
+                if idx < self.panes.len() {
+                    self.selected = idx;
+                    return Action::Attach(idx);
+                }
+            }
+            KeyCode::Enter if has_panes => return Action::Attach(self.selected),
+            KeyCode::Tab if has_panes => self.selected = (self.selected + 1) % self.panes.len(),
+            KeyCode::BackTab if has_panes => {
+                self.selected = (self.selected + self.panes.len() - 1) % self.panes.len();
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right if has_panes => {
+                self.navigate(key.code);
+            }
+            KeyCode::Char('k') if has_panes => self.navigate(KeyCode::Up),
+            KeyCode::Char('j') if has_panes => self.navigate(KeyCode::Down),
+            KeyCode::Char('h') if has_panes => self.navigate(KeyCode::Left),
+            KeyCode::Char('l') if has_panes => self.navigate(KeyCode::Right),
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn paste(&mut self, text: &str) {
+        match self.rename.as_mut() {
+            Some(buffer) => {
+                let room = NAME_MAX.saturating_sub(buffer.chars().count());
+                buffer.extend(text.chars().filter(|c| !c.is_control()).take(room));
+            }
+            None => self.say("Paste ignored. Attach to a pane first."),
         }
     }
 
-    fn record_frame(&mut self, started: Instant) {
+    fn handle_mouse(&mut self, mouse: MouseEvent, term_h: u16, term_w: u16) -> Action {
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return Action::None;
+        }
+        let region = ui::panes_region(Rect::new(0, 0, term_w, term_h));
+        let clicked = ui::compute_pane_areas(region, self.panes.len())
+            .iter()
+            .position(|a| a.contains(Position::new(mouse.column, mouse.row)));
+        let Some(idx) = clicked else {
+            return Action::None;
+        };
+        self.selected = idx;
+        let double = matches!(self.last_click, Some((prev, at)) if prev == idx && at.elapsed() < DOUBLE_CLICK);
+        if double {
+            self.last_click = None;
+            return Action::Attach(idx);
+        }
+        self.last_click = Some((idx, Instant::now()));
+        Action::None
+    }
+
+    fn key_sent(&mut self, idx: usize) {
+        let generation = self.panes[idx].output_generation();
+        self.metrics.key_sent(idx, generation);
+    }
+
+    fn poll_echo(&mut self) {
         let panes = &self.panes;
-        self.metrics.frame(started.elapsed(), |idx| {
-            panes.get(idx).map(Pane::output_generation)
-        });
+        self.metrics
+            .poll_echo(|idx| panes.get(idx).map(Pane::output_generation));
+    }
+
+    fn record_frame(&mut self, started: Instant) {
+        self.metrics.frame(started.elapsed());
+        self.poll_echo();
     }
 }
 
@@ -435,235 +575,37 @@ fn encode_key(key: KeyCode, modifiers: KeyModifiers) -> Option<Vec<u8>> {
 }
 
 fn main() -> Result<()> {
-    Cli::parse();
-    let metrics = metrics::Metrics::from_env()?;
-
-    let original_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
-        original_hook(panic_info);
-    }));
-
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let mut app = App::new(metrics);
-    set_mouse_capture(&mut terminal, app.mouse_capture_enabled)?;
-    let result = run(&mut terminal, &mut app);
-
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
-    result
-}
-
-fn set_mouse_capture<B: Backend + io::Write>(
-    terminal: &mut Terminal<B>,
-    enabled: bool,
-) -> Result<()> {
-    if enabled {
-        execute!(terminal.backend_mut(), EnableMouseCapture)?;
-    } else {
-        execute!(terminal.backend_mut(), DisableMouseCapture)?;
+    let cli = Cli::parse();
+    let socket = proto::socket_path()?;
+    let message = match cli.command {
+        Some(Command::Server) => return server::run(&socket),
+        Some(Command::Kill) => {
+            if std::env::var_os(pty::PANE_ENV).is_some() {
+                bail!("termoil kill does not run inside a termoil pane. Press Ctrl+Space, then Q Q to stop termoil.");
+            }
+            client::kill(&socket)?
+        }
+        None => {
+            if std::env::var_os(pty::PANE_ENV).is_some() {
+                bail!("termoil already runs this pane. Press Ctrl+Space to go back to it.");
+            }
+            let original_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |panic_info| {
+                client::restore_terminal();
+                original_hook(panic_info);
+            }));
+            client::run(&socket)?
+        }
+    };
+    if !message.is_empty() {
+        println!("{message}");
     }
     Ok(())
 }
 
-fn run<B: Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> {
-    let ts = terminal.size()?;
-    let mut last_size = Rect::new(0, 0, ts.width, ts.height);
-
-    loop {
-        let frame_started = Instant::now();
-        app.read_pty_output();
-        terminal.draw(|f| ui::draw(f, app))?;
-        app.record_frame(frame_started);
-
-        if event::poll(Duration::from_millis(UI_POLL_MS))? {
-            match event::read()? {
-                Event::Resize(w, h) => {
-                    let size = Rect::new(0, 0, w, h);
-                    last_size = size;
-                    if app.zoomed {
-                        if let Some(pane) = app.panes.get_mut(app.selected) {
-                            let (rows, cols) = zoom_inner_size(h, w);
-                            pane.resize(rows, cols);
-                        }
-                    } else {
-                        app.resize_all_to_grid(h, w);
-                    }
-                }
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    let size = last_size;
-                    if key.code == KeyCode::F(2) {
-                        app.mouse_capture_enabled = !app.mouse_capture_enabled;
-                        set_mouse_capture(terminal, app.mouse_capture_enabled)?;
-                        continue;
-                    }
-                    if app.zoomed {
-                        if key.code == KeyCode::Char(' ')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            app.zoomed = false;
-                            app.scroll_offset = 0;
-                            app.resize_all_to_grid(size.height, size.width);
-                        } else {
-                            app.send_key(key.code, key.modifiers);
-                        }
-                    } else {
-                        match key.code {
-                            KeyCode::Char('q') => return Ok(()),
-                            KeyCode::Char('n') if app.panes.len() < 9 => {
-                                let _ = app.spawn_shell(24, 80);
-                                app.resize_all_to_grid(size.height, size.width);
-                            }
-                            KeyCode::Char('x') => {
-                                app.close_selected_pane();
-                            }
-                            KeyCode::Char('r') => {
-                                app.restart_selected_pane(size.height, size.width);
-                            }
-                            KeyCode::Char(']') => {
-                                app.focus_next_attention();
-                            }
-                            KeyCode::Char('[') => {
-                                app.focus_prev_attention();
-                            }
-                            KeyCode::Char('a') => {
-                                app.acknowledge_selected_attention();
-                            }
-                            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
-                                let idx = (c as u8 - b'1') as usize;
-                                if idx < app.panes.len() {
-                                    app.selected = idx;
-                                    app.zoomed = true;
-                                    app.scroll_offset = 0;
-                                    if let Some(pane) = app.panes.get_mut(app.selected) {
-                                        let (rows, cols) = zoom_inner_size(size.height, size.width);
-                                        pane.resize(rows, cols);
-                                    }
-                                }
-                            }
-                            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
-                                app.navigate(key.code);
-                            }
-                            KeyCode::Enter if !app.panes.is_empty() => {
-                                app.zoomed = true;
-                                app.scroll_offset = 0;
-                                if let Some(pane) = app.panes.get_mut(app.selected) {
-                                    let (rows, cols) = zoom_inner_size(size.height, size.width);
-                                    pane.resize(rows, cols);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Event::Mouse(mouse) if app.zoomed && app.mouse_capture_enabled => {
-                    app.handle_mouse(mouse, last_size);
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl App {
-    fn handle_mouse(&mut self, mouse: MouseEvent, term_area: Rect) {
-        if let Some(pane) = self.panes.get_mut(self.selected) {
-            let mode = pane.mouse_protocol_mode();
-            if mode == vt100::MouseProtocolMode::None {
-                match mouse.kind {
-                    MouseEventKind::ScrollUp => {
-                        let _ = pane.write_bytes(&[27, 91, 65]);
-                    }
-                    MouseEventKind::ScrollDown => {
-                        let _ = pane.write_bytes(&[27, 91, 66]);
-                    }
-                    _ => {}
-                }
-                return;
-            }
-
-            if term_area.width <= 2 || term_area.height <= 2 {
-                return;
-            }
-
-            if mouse.column == 0
-                || mouse.row == 0
-                || mouse.column >= term_area.width.saturating_sub(1)
-                || mouse.row >= term_area.height.saturating_sub(1)
-            {
-                return;
-            }
-
-            let x = mouse.column;
-            let y = mouse.row;
-            let modifier_bits = mouse_modifier_bits(mouse.modifiers);
-
-            let event = match mouse.kind {
-                MouseEventKind::Down(button) => {
-                    let button_code = match button {
-                        crossterm::event::MouseButton::Left => 0,
-                        crossterm::event::MouseButton::Middle => 1,
-                        crossterm::event::MouseButton::Right => 2,
-                    };
-                    Some((button_code | modifier_bits, false))
-                }
-                MouseEventKind::Up(_) => Some((3 | modifier_bits, true)),
-                MouseEventKind::Drag(button) => {
-                    if matches!(
-                        mode,
-                        vt100::MouseProtocolMode::ButtonMotion
-                            | vt100::MouseProtocolMode::AnyMotion
-                    ) {
-                        let button_code = match button {
-                            crossterm::event::MouseButton::Left => 0,
-                            crossterm::event::MouseButton::Middle => 1,
-                            crossterm::event::MouseButton::Right => 2,
-                        };
-                        Some((button_code | 32 | modifier_bits, false))
-                    } else {
-                        None
-                    }
-                }
-                MouseEventKind::Moved => {
-                    if mode == vt100::MouseProtocolMode::AnyMotion {
-                        Some((35 | modifier_bits, false))
-                    } else {
-                        None
-                    }
-                }
-                MouseEventKind::ScrollUp => Some((64 | modifier_bits, false)),
-                MouseEventKind::ScrollDown => Some((65 | modifier_bits, false)),
-                MouseEventKind::ScrollLeft => Some((66 | modifier_bits, false)),
-                MouseEventKind::ScrollRight => Some((67 | modifier_bits, false)),
-            };
-
-            if let Some((cb, release)) = event {
-                if let Some(bytes) =
-                    encode_xterm_mouse(pane.mouse_protocol_encoding(), cb, x, y, release)
-                {
-                    let _ = pane.write_bytes(&bytes);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{encode_key, encode_xterm_mouse};
+    use super::encode_key;
     use crossterm::event::{KeyCode, KeyModifiers};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Vec<u8> {
@@ -730,25 +672,5 @@ mod tests {
     fn unsupported_keys_have_no_encoding() {
         assert_eq!(encode_key(KeyCode::F(13), KeyModifiers::NONE), None);
         assert_eq!(encode_key(KeyCode::CapsLock, KeyModifiers::NONE), None);
-    }
-
-    #[test]
-    fn mouse_sgr_and_default_encodings() {
-        assert_eq!(
-            encode_xterm_mouse(vt100::MouseProtocolEncoding::Sgr, 0, 10, 5, false),
-            Some(b"\x1b[<0;10;5M".to_vec())
-        );
-        assert_eq!(
-            encode_xterm_mouse(vt100::MouseProtocolEncoding::Sgr, 3, 300, 2, true),
-            Some(b"\x1b[<3;300;2m".to_vec())
-        );
-        assert_eq!(
-            encode_xterm_mouse(vt100::MouseProtocolEncoding::Default, 0, 1, 1, false),
-            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
-        );
-        assert_eq!(
-            encode_xterm_mouse(vt100::MouseProtocolEncoding::Default, 0, 300, 1, false),
-            None
-        );
     }
 }
