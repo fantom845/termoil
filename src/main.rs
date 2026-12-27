@@ -6,6 +6,7 @@ mod doctor;
 mod events;
 mod hooks;
 mod input;
+mod launch;
 mod metrics;
 mod proto;
 mod pty;
@@ -21,8 +22,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use nix::unistd::Pid;
 use pty::Pane;
 use ratatui::prelude::*;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const MAX_PANES: usize = 16;
@@ -31,6 +34,7 @@ const BRANCH_REFRESH_TICKS: u64 = 60;
 const CONFIRM_WINDOW: Duration = Duration::from_secs(2);
 const MESSAGE_TTL: Duration = Duration::from_secs(3);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const LAYOUT_WAIT: Duration = Duration::from_millis(300);
 
 #[derive(Parser)]
 #[command(
@@ -132,6 +136,32 @@ enum Prompt {
     Dismissed,
 }
 
+pub enum Question {
+    Setup {
+        pane: u64,
+        repo: PathBuf,
+        script: String,
+        command: Option<String>,
+        session: Option<String>,
+    },
+    Remove(launch::Worktree),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tile {
+    NeedsYou,
+    Working,
+    Done,
+    Idle,
+    Error,
+    Exited,
+}
+
+type Launching = (
+    mpsc::Receiver<Result<launch::Worktree, String>>,
+    launch::Request,
+);
+
 enum Action {
     None,
     Leave,
@@ -157,6 +187,39 @@ pub struct App {
     next_id: u64,
     closing: Vec<Pid>,
     events: events::Log,
+    pub dialog: Option<launch::Dialog>,
+    last_choice: usize,
+    launches: Vec<Launching>,
+    pub questions: VecDeque<Question>,
+    pub help: bool,
+    pub filter: bool,
+    pub hooks_missing: bool,
+    size: (u16, u16),
+    laid_out: Vec<usize>,
+    layout_due: Option<Instant>,
+}
+
+fn hooks_missing() -> bool {
+    !hooks::targets()
+        .iter()
+        .any(|target| hooks::installed(target).unwrap_or(false))
+}
+
+fn start(pane: &mut Pane, line: Option<String>, session: Option<String>) {
+    if let Some(line) = line {
+        pane.type_when_ready(format!("{line}\r").into_bytes());
+        if let Some(session) = session {
+            pane.resumed = Some((agent::Agent::Claude, session));
+        }
+    }
+}
+
+fn with_setup(command: Option<String>) -> String {
+    let setup = format!("./{}", launch::SETUP);
+    match command {
+        Some(command) => format!("{setup} && {command}"),
+        None => setup,
+    }
 }
 
 pub struct PaneStatus {
@@ -186,6 +249,16 @@ impl App {
             next_id: 1,
             closing: Vec::new(),
             events,
+            dialog: None,
+            last_choice: 0,
+            launches: Vec::new(),
+            questions: VecDeque::new(),
+            help: false,
+            filter: false,
+            hooks_missing: hooks_missing(),
+            size: (24, 80),
+            laid_out: Vec::new(),
+            layout_due: None,
         }
     }
 
@@ -222,19 +295,165 @@ impl App {
     }
 
     fn new_pane(&mut self, rows: u16, cols: u16, cwd: &std::path::Path) -> Result<Pane> {
-        let pane = Pane::spawn_shell(rows, cols, cwd, self.next_id)?;
+        let pane = Pane::spawn_shell(rows, cols, cwd, self.next_id, self.config.scrollback)?;
         self.next_id += 1;
         Ok(pane)
     }
 
-    fn spawn_shell(&mut self, term_h: u16, term_w: u16) -> Result<()> {
+    pub fn visible(&self) -> Vec<usize> {
+        (0..self.panes.len())
+            .filter(|&i| !self.filter || self.attention[i])
+            .collect()
+    }
+
+    fn open_dialog(&mut self) {
+        if self.panes.len() + self.launches.len() >= MAX_PANES {
+            self.say(format!("termoil shows at most {MAX_PANES} panes"));
+            return;
+        }
+        self.dialog = Some(launch::Dialog::new(
+            launch::choices(&self.config.presets),
+            self.last_choice,
+            &self.cwd,
+        ));
+    }
+
+    fn submit(&mut self, request: launch::Request) {
+        self.last_choice = request.choice;
+        match request.worktree.clone() {
+            None => {
+                let dir = request.dir.clone();
+                self.launch(request, dir, None);
+            }
+            Some((repo, branch)) => {
+                let (tx, rx) = mpsc::channel();
+                let dir = request.dir.clone();
+                self.say(format!(
+                    "Creating worktree {}",
+                    launch::tilde(&launch::worktree_path(&repo, &branch))
+                ));
+                std::thread::spawn(move || {
+                    let _ = tx.send(launch::create_worktree(&dir, &repo, &branch));
+                });
+                self.launches.push((rx, request));
+            }
+        }
+    }
+
+    fn finish_launches(&mut self) {
+        let mut i = 0;
+        while i < self.launches.len() {
+            let result = match self.launches[i].0.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => Err("git did not finish".to_string()),
+            };
+            let (_, request) = self.launches.remove(i);
+            match result {
+                Ok(worktree) => {
+                    let dir = worktree.path.clone();
+                    self.launch(request, dir, Some(worktree));
+                }
+                Err(err) => self.say(format!("Could not create the worktree: {err}")),
+            }
+        }
+    }
+
+    fn launch(
+        &mut self,
+        request: launch::Request,
+        dir: PathBuf,
+        worktree: Option<launch::Worktree>,
+    ) {
+        if self.panes.len() >= MAX_PANES {
+            self.say(format!("termoil shows at most {MAX_PANES} panes"));
+            return;
+        }
+        self.filter = false;
+        let (term_h, term_w) = self.size;
         let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len() + 1);
         let (rows, cols) = sizes.last().copied().unwrap_or((24, 80));
-        let cwd = self.cwd.clone();
-        let pane = self.new_pane(rows, cols, &cwd)?;
+        let mut pane = match self.new_pane(rows, cols, &dir) {
+            Ok(pane) => pane,
+            Err(err) => {
+                self.say(format!("Could not start a shell: {err}"));
+                return;
+            }
+        };
+        pane.name = request.name;
+        let session = matches!(request.kind, launch::Kind::Agent(agent::Agent::Claude))
+            .then(launch::new_session_id)
+            .flatten();
+        let command = launch::command(&request.kind, &request.prompt, session.as_deref());
+        let setup = worktree
+            .as_ref()
+            .and_then(|wt| launch::setup_script(&wt.path).map(|script| (wt.repo.clone(), script)));
+        match setup {
+            Some((repo, Ok(script))) if !launch::trusted(&repo, &script) => {
+                self.questions.push_back(Question::Setup {
+                    pane: pane.id,
+                    repo,
+                    script,
+                    command,
+                    session,
+                });
+            }
+            Some((_, Ok(_))) => start(&mut pane, Some(with_setup(command)), session),
+            Some((_, Err(err))) => {
+                self.say(err);
+                start(&mut pane, command, session);
+            }
+            None => start(&mut pane, command, session),
+        }
+        pane.worktree = worktree;
         self.push_pane(pane);
-        self.resize_all_to_grid(term_h, term_w);
-        Ok(())
+    }
+
+    fn answer(&mut self, yes: bool) {
+        let Some(question) = self.questions.pop_front() else {
+            return;
+        };
+        match question {
+            Question::Setup {
+                pane,
+                repo,
+                script,
+                command,
+                session,
+            } => {
+                if yes {
+                    if let Err(err) = launch::trust(&repo, &script) {
+                        self.say(format!("Could not save the trust: {err:#}"));
+                    }
+                }
+                let line = if yes {
+                    Some(with_setup(command))
+                } else {
+                    command
+                };
+                if let Some(pane) = self
+                    .panes
+                    .iter_mut()
+                    .find(|p| p.id == pane && !p.is_exited())
+                {
+                    start(pane, line, session);
+                }
+            }
+            Question::Remove(worktree) => {
+                let path = launch::tilde(&worktree.path);
+                if !yes {
+                    self.say(format!("Kept worktree {path}"));
+                } else {
+                    match launch::remove_worktree(&worktree) {
+                        Ok(()) => self.say(format!("Removed worktree {path}. Its branch stays.")),
+                        Err(err) => self.say(format!("Could not remove {path}: {err}")),
+                    }
+                }
+            }
+        }
     }
 
     fn pump(&mut self, attached: Option<usize>, mirror: &mut dyn FnMut(&[u8])) -> Vec<usize> {
@@ -265,6 +484,7 @@ impl App {
             for pane in &mut self.panes {
                 pane.refresh_branch();
             }
+            self.hooks_missing = hooks_missing();
         }
         for pane in &mut self.panes {
             if !pane.is_exited() {
@@ -280,7 +500,7 @@ impl App {
             if pane.hooked.is_some() && (pane.is_exited() || pane.shell_in_foreground()) {
                 pane.hooked = None;
             }
-            if pane.hooked.is_some() || pane.resume_gave_up() {
+            if pane.resumed.is_some() && (pane.hooked.is_some() || pane.resume_gave_up()) {
                 pane.resumed = None;
             }
             let screen_prompts = pane
@@ -299,9 +519,17 @@ impl App {
             } else if !screen_prompts {
                 self.prompts[i] = Prompt::Absent;
             } else if pane.quiet() {
-                let shown = self
-                    .watchdog
-                    .needs_attention(&pane.cursor_line(), &pane.lines_near_cursor());
+                let key = (pane.output_generation(), pane.size());
+                let shown = match pane.watched {
+                    Some((generation, size, shown)) if (generation, size) == key => shown,
+                    _ => {
+                        let shown = self
+                            .watchdog
+                            .needs_attention(&pane.cursor_line(), &pane.lines_near_cursor());
+                        pane.watched = Some((key.0, key.1, shown));
+                        shown
+                    }
+                };
                 self.prompts[i] = match (shown, self.prompts[i]) {
                     (false, _) => Prompt::Absent,
                     (true, Prompt::Absent) => Prompt::Waiting,
@@ -325,7 +553,46 @@ impl App {
                     .clear(pane.id, if watching { "seen" } else { "resolved" });
             }
         }
+        self.finish_launches();
+        let visible = self.visible();
+        if let (false, Some(&first)) = (visible.contains(&self.selected), visible.first()) {
+            self.selected = first;
+        }
+        if visible != self.laid_out && self.layout_due.is_none() {
+            self.layout_due = Some(if self.filter { now + LAYOUT_WAIT } else { now });
+        }
+        if attached.is_none() && self.layout_due.is_some_and(|due| now >= due) {
+            let (term_h, term_w) = self.size;
+            self.resize_all_to_grid(term_h, term_w);
+        }
         newly
+    }
+
+    pub fn resize_later(&mut self, term_h: u16, term_w: u16) {
+        self.size = (term_h, term_w);
+        self.layout_due = Some(Instant::now() + LAYOUT_WAIT);
+    }
+
+    pub fn frame_key(&self) -> Vec<u64> {
+        let mut key = vec![self.selected as u64, self.panes.len() as u64];
+        for pane in &self.panes {
+            key.push(pane.id);
+            key.push(pane.output_generation());
+        }
+        key
+    }
+
+    pub fn tile(&self, i: usize) -> Tile {
+        let status = self.pane_status(i);
+        match status.state {
+            "exited" => Tile::Exited,
+            "done" => Tile::Done,
+            "error" => Tile::Error,
+            "working" => Tile::Working,
+            "waiting" if status.reason.as_deref() == Some(pty::FINISHED) => Tile::Done,
+            "needs_you" | "waiting" => Tile::NeedsYou,
+            _ => Tile::Idle,
+        }
     }
 
     fn alert_text(&self, i: usize) -> String {
@@ -445,6 +712,7 @@ impl App {
                     "attention": self.attention[i],
                     "branch": pane.branch(),
                     "cwd": pane.current_dir(),
+                    "worktree": pane.worktree.as_ref().map(|w| &w.path),
                     "session": pane.hooked.as_ref().and_then(|h| h.session.clone()),
                 })
             })
@@ -464,6 +732,7 @@ impl App {
                     .or_else(|| pane.resumed.clone());
                 session::Saved {
                     name: pane.name.clone(),
+                    worktree: pane.worktree.clone(),
                     cwd: pane.current_dir(),
                     agent: bound.as_ref().map(|(agent, _)| *agent),
                     session: bound.map(|(_, session)| session),
@@ -485,6 +754,7 @@ impl App {
                 }
             };
             pane.name = entry.name.clone();
+            pane.worktree = entry.worktree.clone();
             if let (Some(agent), Some(session)) = (entry.agent, entry.session.as_deref()) {
                 if agent::valid_session(session) {
                     pane.type_when_ready(
@@ -508,15 +778,31 @@ impl App {
     }
 
     fn resize_all_to_grid(&mut self, term_h: u16, term_w: u16) {
-        let sizes = Self::grid_inner_sizes(term_h, term_w, self.panes.len());
-        for (pane, (rows, cols)) in self.panes.iter_mut().zip(sizes) {
-            pane.resize(rows, cols);
+        self.size = (term_h, term_w);
+        self.layout_due = None;
+        let visible = self.visible();
+        let sizes = Self::grid_inner_sizes(term_h, term_w, visible.len());
+        for (&i, (rows, cols)) in visible.iter().zip(sizes) {
+            self.panes[i].resize(rows, cols);
         }
+        self.laid_out = visible;
     }
 
     fn close_selected_pane(&mut self, term_h: u16, term_w: u16) {
         let idx = self.selected;
         self.stop_pane(idx);
+        let note = match self.panes[idx].worktree.clone() {
+            Some(worktree) if launch::worktree_clean(&worktree) => {
+                self.questions.push_back(Question::Remove(worktree));
+                None
+            }
+            Some(worktree) => Some(format!(
+                "Closed pane {}. Kept worktree {}: it has changes.",
+                idx + 1,
+                launch::tilde(&worktree.path)
+            )),
+            None => Some(format!("Closed pane {}", idx + 1)),
+        };
         self.panes.remove(idx);
         self.attention.remove(idx);
         self.attention_since.remove(idx);
@@ -525,7 +811,9 @@ impl App {
             self.selected = self.panes.len().saturating_sub(1);
         }
         self.resize_all_to_grid(term_h, term_w);
-        self.say(format!("Closed pane {}", idx + 1));
+        if let Some(note) = note {
+            self.say(note);
+        }
     }
 
     fn restart_selected_pane(&mut self, term_h: u16, term_w: u16) {
@@ -536,6 +824,7 @@ impl App {
         match self.new_pane(rows, cols, &cwd) {
             Ok(mut new_pane) => {
                 new_pane.name = self.panes[idx].name.take();
+                new_pane.worktree = self.panes[idx].worktree.take();
                 self.stop_pane(idx);
                 self.panes[idx] = new_pane;
                 self.attention[idx] = false;
@@ -599,10 +888,14 @@ impl App {
     }
 
     fn navigate(&mut self, direction: KeyCode) {
-        let count = self.panes.len();
+        let visible = self.visible();
+        let count = visible.len();
+        let Some(at) = visible.iter().position(|&i| i == self.selected) else {
+            return;
+        };
         let (_rows, cols) = ui::grid_dimensions(count);
-        let cur_row = self.selected / cols;
-        let cur_col = self.selected % cols;
+        let cur_row = at / cols;
+        let cur_col = at % cols;
 
         let (new_row, new_col) = match direction {
             KeyCode::Up => (cur_row.saturating_sub(1), cur_col),
@@ -617,14 +910,46 @@ impl App {
             new_idx = count - 1;
         }
         if new_idx < count {
-            self.selected = new_idx;
+            self.selected = visible[new_idx];
         }
+    }
+
+    fn cycle(&mut self, forward: bool) {
+        let visible = self.visible();
+        let len = visible.len();
+        if len == 0 {
+            return;
+        }
+        let at = visible
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0);
+        self.selected = visible[if forward {
+            (at + 1) % len
+        } else {
+            (at + len - 1) % len
+        }];
     }
 
     fn handle_key(&mut self, key: KeyEvent, term_h: u16, term_w: u16) -> Action {
         let pending = self.confirm.take();
         let confirmed = |what: Confirm| matches!(pending, Some((p, at)) if p == what && at.elapsed() < CONFIRM_WINDOW);
-        let has_panes = !self.panes.is_empty();
+        let has_panes = !self.visible().is_empty();
+        if self.help {
+            self.help = false;
+            return Action::None;
+        }
+        if let Some(dialog) = self.dialog.as_mut() {
+            match dialog.key(key.code, key.modifiers) {
+                launch::Outcome::Open => {}
+                launch::Outcome::Cancel => self.dialog = None,
+                launch::Outcome::Submit(request) => {
+                    self.dialog = None;
+                    self.submit(request);
+                }
+            }
+            return Action::None;
+        }
         if let Some(buffer) = self.rename.as_mut() {
             match key.code {
                 KeyCode::Enter => {
@@ -650,6 +975,19 @@ impl App {
             }
             return Action::None;
         }
+        if !self.questions.is_empty() {
+            match key.code {
+                KeyCode::Char('y') => {
+                    self.answer(true);
+                    return Action::None;
+                }
+                KeyCode::Esc => {
+                    self.answer(false);
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('q') => return Action::Leave,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -661,11 +999,13 @@ impl App {
                 }
                 self.confirm = Some((Confirm::Stop, Instant::now()));
             }
-            KeyCode::Char('n') => {
-                if self.panes.len() >= MAX_PANES {
-                    self.say(format!("termoil shows at most {MAX_PANES} panes"));
-                } else if let Err(err) = self.spawn_shell(term_h, term_w) {
-                    self.say(format!("Could not start a shell: {err}"));
+            KeyCode::Char('n') => self.open_dialog(),
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('f') => {
+                self.filter = !self.filter;
+                self.layout_due = Some(Instant::now());
+                if self.filter && self.visible().is_empty() {
+                    self.say("No pane is waiting for you. Press f to show every pane.");
                 }
             }
             KeyCode::Char('x') if has_panes => {
@@ -703,10 +1043,8 @@ impl App {
                 }
             }
             KeyCode::Enter if has_panes => return Action::Attach(self.selected),
-            KeyCode::Tab if has_panes => self.selected = (self.selected + 1) % self.panes.len(),
-            KeyCode::BackTab if has_panes => {
-                self.selected = (self.selected + self.panes.len() - 1) % self.panes.len();
-            }
+            KeyCode::Tab => self.cycle(true),
+            KeyCode::BackTab => self.cycle(false),
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right if has_panes => {
                 self.navigate(key.code);
             }
@@ -720,6 +1058,10 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.paste(text);
+            return;
+        }
         match self.rename.as_mut() {
             Some(buffer) => {
                 let room = NAME_MAX.saturating_sub(buffer.chars().count());
@@ -733,11 +1075,15 @@ impl App {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return Action::None;
         }
+        if self.dialog.is_some() || self.help {
+            return Action::None;
+        }
         let region = ui::panes_region(Rect::new(0, 0, term_w, term_h));
-        let clicked = ui::compute_pane_areas(region, self.panes.len())
+        let visible = self.visible();
+        let clicked = ui::compute_pane_areas(region, visible.len())
             .iter()
             .position(|a| a.contains(Position::new(mouse.column, mouse.row)));
-        let Some(idx) = clicked else {
+        let Some(idx) = clicked.map(|k| visible[k]) else {
             return Action::None;
         };
         self.selected = idx;

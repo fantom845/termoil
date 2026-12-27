@@ -25,12 +25,15 @@
 - [x] Background server owns the panes: `q` leaves, panes keep running, `termoil` reconnects, `QQ` or `termoil kill` stops everything.
 - [x] Fix review findings: PTY fd leak between panes, ignored SIGPIPE, server freeze on a large paste, alerts that split escape sequences, kitty detach with lock keys, `termoil kill` inside a pane.
 - [x] Claude Code and Codex hooks (`termoil setup`), hook-based pane state, macOS notifications with no window open, restore after stop or reboot with agent resume, `status --json`, `doctor`, `stats`, `config.toml` (`notify`, `sound`, `detach_key`), `g` next waiting pane, per-pane panic containment.
+- [x] New-pane dialog with agent presets, first prompt and an optional git worktree per pane, `.termoil/setup` with consent, worktree removal on close, status-first tiles and header, `f` waiting filter, `?` help, configurable scrollback, slow-client queue, 300 ms resize wait, idle CPU under 3% with 16 panes.
 
 ## Priority Before New Features
 - [ ] Add semantic prompt support (OSC 133 zones) for future jump-to-latest-prompt behavior in long sessions.
 - [ ] Make alert pulse speed configurable (default slower than current).
 
 ## Backlog (After Priority)
-- [ ] Spawn with command/preset support.
+- [ ] Upgrade vt100 to 0.18 (needs a `replay()` rewrite: 0.18 moves rows into scrollback on resize).
+- [ ] Optional tile crop mode (keep each PTY at full size) if reflow in tiles causes problems.
+- [ ] Session file name from the full socket path, not only its stem (two sockets with the same file name share a saved session).
 - [ ] Watchdog patterns in `config.toml`.
 - [ ] Optional webhook notifications.

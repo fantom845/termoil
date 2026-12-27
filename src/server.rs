@@ -13,6 +13,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileTypeExt;
@@ -29,8 +30,13 @@ const READ_BUF_SIZE: usize = 65536;
 const OUTPUT_CHUNK: usize = 1 << 20;
 const HELLO_WAIT: Duration = Duration::from_secs(2);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+const CLIENT_WRITE_WAIT: Duration = Duration::from_millis(10);
+const CLIENT_FLUSH_BUDGET: Duration = Duration::from_millis(20);
+const CLIENT_GOODBYE_WAIT: Duration = Duration::from_secs(2);
+const CLIENT_QUEUE_MAX: usize = 8 << 20;
 const STARTUP_GRACE: Duration = Duration::from_secs(10);
 const SAVE_TICKS: u64 = 30;
+const IDLE_DRAW_TICKS: u64 = 15;
 
 #[derive(Clone, Default)]
 struct Output(Rc<RefCell<Vec<u8>>>);
@@ -75,6 +81,61 @@ struct Client {
     cols: u16,
     terminal: Terminal<CrosstermBackend<Output>>,
     view: View,
+    queue: VecDeque<Vec<u8>>,
+    queued: usize,
+    written: usize,
+    resync: bool,
+}
+
+impl Client {
+    fn enqueue(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.queued + bytes.len() > CLIENT_QUEUE_MAX {
+            let keep = usize::from(self.written > 0);
+            self.queue.truncate(keep);
+            self.queued = self.queue.iter().map(Vec::len).sum();
+            self.resync = true;
+            return;
+        }
+        for chunk in bytes.chunks(OUTPUT_CHUNK) {
+            let frame = ToClient::Output(chunk.to_vec()).encode();
+            self.queued += frame.len();
+            self.queue.push_back(frame);
+        }
+    }
+
+    fn write_queue(&mut self, budget: Duration) -> io::Result<()> {
+        let started = Instant::now();
+        while let Some(front) = self.queue.front() {
+            if started.elapsed() >= budget {
+                break;
+            }
+            match self.stream.write(&front[self.written..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    self.written += n;
+                    if self.written == front.len() {
+                        self.queued -= front.len();
+                        self.queue.pop_front();
+                        self.written = 0;
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
 }
 
 enum Flow {
@@ -97,6 +158,9 @@ struct Server {
     socket: PathBuf,
     restore: Vec<Saved>,
     saved: Option<Vec<Saved>>,
+    dirty: bool,
+    drawn: Vec<u64>,
+    drawn_at: u64,
 }
 
 pub fn run(socket: &Path, restore: bool) -> Result<()> {
@@ -122,6 +186,9 @@ pub fn run(socket: &Path, restore: bool) -> Result<()> {
             Vec::new()
         },
         saved: None,
+        dirty: true,
+        drawn: Vec::new(),
+        drawn_at: 0,
     };
     let result = server.serve(&listener);
     let _ = std::fs::remove_file(socket);
@@ -306,12 +373,19 @@ impl Server {
                 }
             }
             None => {
+                let key = self.app.frame_key();
+                let due = self.dirty
+                    || key != self.drawn
+                    || self.app.tick.wrapping_sub(self.drawn_at) >= IDLE_DRAW_TICKS;
                 match &mut self.client {
-                    Some(client) => {
+                    Some(client) if due => {
                         client.terminal.draw(|f| ui::draw(f, &self.app))?;
                         self.app.record_frame(frame_started);
+                        self.dirty = false;
+                        self.drawn = key;
+                        self.drawn_at = self.app.tick;
                     }
-                    None => self.app.poll_echo(),
+                    _ => self.app.poll_echo(),
                 }
                 let alerts = std::mem::take(&mut self.held_alerts);
                 self.app.notify(&alerts, false, &mut self.output.clone());
@@ -326,13 +400,28 @@ impl Server {
         let Some(client) = &mut self.client else {
             return;
         };
-        let sent = bytes.chunks(OUTPUT_CHUNK).try_for_each(|chunk| {
-            proto::send(
-                &mut client.stream,
-                &ToClient::Output(chunk.to_vec()).encode(),
-            )
-        });
-        if sent.is_err() {
+        if !client.resync {
+            client.enqueue(&bytes);
+        } else if client.queue.is_empty() {
+            client.resync = false;
+            let out = self.output.clone();
+            out.push(b"\x18");
+            match client.view {
+                View::Grid => {
+                    if client.terminal.clear().is_err() {
+                        self.drop_client();
+                        return;
+                    }
+                }
+                View::Attached { pane, .. } => {
+                    out.push(attach::ENTER);
+                    out.push(&self.app.panes[pane].replay());
+                    out.push(b"\x1b[?2026l");
+                }
+            }
+            client.enqueue(&self.output.take());
+        }
+        if client.write_queue(CLIENT_FLUSH_BUDGET).is_err() {
             self.drop_client();
         }
     }
@@ -351,10 +440,18 @@ impl Server {
     fn dismiss(&mut self, reason: &str) {
         self.flush();
         if let Some(client) = &mut self.client {
-            let _ = proto::send(
-                &mut client.stream,
-                &ToClient::Exit(reason.to_string()).encode(),
-            );
+            let goodbye = client
+                .stream
+                .set_write_timeout(Some(CLIENT_GOODBYE_WAIT))
+                .and_then(|()| client.write_queue(CLIENT_GOODBYE_WAIT))
+                .is_ok()
+                && client.queue.is_empty();
+            if goodbye {
+                let _ = proto::send(
+                    &mut client.stream,
+                    &ToClient::Exit(reason.to_string()).encode(),
+                );
+            }
         }
         self.drop_client();
     }
@@ -412,6 +509,7 @@ impl Server {
         if let ToServer::Notify(payload) = &message {
             if let Ok(event) = serde_json::from_slice::<HookEvent>(payload) {
                 self.app.apply_hook(&event);
+                self.dirty = true;
             }
             return Ok(Flow::Continue);
         }
@@ -472,6 +570,7 @@ impl Server {
         cols: u16,
     ) -> Result<()> {
         self.dismiss("termoil was opened in another terminal.");
+        stream.set_write_timeout(Some(CLIENT_WRITE_WAIT))?;
         let mut terminal = Terminal::with_options(
             CrosstermBackend::new(self.output.clone()),
             TerminalOptions {
@@ -495,6 +594,10 @@ impl Server {
             cols,
             terminal,
             view: View::Grid,
+            queue: VecDeque::new(),
+            queued: 0,
+            written: 0,
+            resync: false,
         });
         Ok(())
     }
@@ -522,6 +625,7 @@ impl Server {
     }
 
     fn handle_messages(&mut self) -> Result<Flow> {
+        self.dirty = true;
         while let Some(client) = &mut self.client {
             let message = match client.frames.next_to_server() {
                 Ok(Some(message)) => message,
@@ -557,7 +661,7 @@ impl Server {
             View::Attached { pane, .. } => self.app.panes[pane].resize(rows, cols),
             View::Grid => {
                 client.terminal.resize(Rect::new(0, 0, cols, rows))?;
-                self.app.resize_all_to_grid(rows, cols);
+                self.app.resize_later(rows, cols);
             }
         }
         Ok(())
@@ -625,6 +729,7 @@ impl Server {
             View::Grid => {
                 let mut events = Vec::new();
                 client.keys.flush(&mut events);
+                self.dirty |= !events.is_empty();
                 self.grid_events(events)
             }
         }

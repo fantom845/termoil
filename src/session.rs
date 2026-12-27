@@ -15,6 +15,8 @@ pub struct Saved {
     pub agent: Option<Agent>,
     #[serde(default)]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<crate::launch::Worktree>,
 }
 
 pub fn path(socket: &Path) -> PathBuf {
