@@ -75,7 +75,12 @@ impl Harness {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create stress dir");
         fs::write(dir.join(".inputrc"), "set enable-bracketed-paste off\n").expect("write inputrc");
-        Self::open(dir.clone(), rows, cols, record, None, &dir)
+        write_tool(
+            &dir,
+            "osascript",
+            "printf '%s\\n' \"$*\" >> \"$HOME/osascript.log\"\n",
+        );
+        Self::open(dir.clone(), rows, cols, record, None, &dir, None)
     }
 
     fn another_client(&self, rows: u16, cols: u16) -> Self {
@@ -86,6 +91,7 @@ impl Harness {
             true,
             Some(self.server),
             &self.dir,
+            None,
         )
     }
 
@@ -96,6 +102,7 @@ impl Harness {
         record: bool,
         server: Option<u32>,
         cwd: &Path,
+        answer: Option<&[u8]>,
     ) -> Self {
         let size = Winsize {
             ws_row: rows,
@@ -111,7 +118,14 @@ impl Harness {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_termoil"));
         cmd.current_dir(cwd)
             .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
             .env("HOME", &dir)
             .env("SHELL", "/bin/bash")
             .env("PS1", "$ ")
@@ -162,6 +176,10 @@ impl Harness {
         });
 
         sleep_ms(500);
+        let mut master = master;
+        if let Some(answer) = answer {
+            master.write_all(answer).expect("answer termoil");
+        }
         let server = server.unwrap_or_else(|| wait_for_server(child.id()));
         Self {
             child,
@@ -317,6 +335,16 @@ impl Harness {
     }
 }
 
+fn write_tool(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("create bin dir");
+    let path = bin.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write tool");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod tool");
+    path
+}
+
 fn socket_path(dir: &Path) -> PathBuf {
     dir.join("sock").join("termoil.sock")
 }
@@ -338,7 +366,7 @@ fn wait_for_server(client: u32) -> u32 {
     loop {
         if let Some(info) = children_of(client)
             .into_iter()
-            .find(|c| c.command.ends_with(" server"))
+            .find(|c| c.command.contains(" server"))
         {
             return info.pid;
         }
@@ -986,7 +1014,7 @@ fn s6_persistence() {
         sleep_ms(100);
     }
 
-    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &dir);
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &dir, None);
     (h.panes, h.selected) = (2, 1);
     h.wait_screen("grid after reconnect", 3000, |s| {
         grid_visible(s) && s.contents().contains("keeper") && s.contents().contains(" 2 panes ")
@@ -999,7 +1027,7 @@ fn s6_persistence() {
 
     let work = dir.join("work");
     fs::create_dir_all(&work).expect("create work dir");
-    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &work);
+    let mut h = Harness::open(dir.clone(), rows, cols, true, Some(server), &work, None);
     (h.panes, h.selected) = (2, 1);
     h.wait_screen("grid after client crash", 3000, grid_visible);
     h.spawn_panes(1);
@@ -1292,5 +1320,584 @@ fn s7_pane_environment() {
         body.len() / 1000
     );
     h.assert_alive("pane environment");
+    h.quit();
+}
+
+const BIN: &str = env!("CARGO_BIN_EXE_termoil");
+
+fn status(dir: &Path) -> serde_json::Value {
+    let out = Command::new(BIN)
+        .args(["status", "--json"])
+        .env("HOME", dir)
+        .env("TERMOIL_SOCKET", socket_path(dir))
+        .output()
+        .expect("run termoil status");
+    serde_json::from_slice(&out.stdout).expect("status json")
+}
+
+fn pane_field(status: &serde_json::Value, pane: usize, key: &str) -> serde_json::Value {
+    status["panes"][pane - 1][key].clone()
+}
+
+fn wait_status(
+    dir: &Path,
+    what: &str,
+    within_ms: u64,
+    check: impl Fn(&serde_json::Value) -> bool,
+) -> u128 {
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(within_ms);
+    loop {
+        let status = status(dir);
+        if check(&status) {
+            return started.elapsed().as_millis();
+        }
+        assert!(Instant::now() < deadline, "{what}: status was {status}");
+        sleep_ms(20);
+    }
+}
+
+fn hook(dir: &Path, pane: u64, agent: &str, event: &str, input: &str) -> u128 {
+    let started = Instant::now();
+    let mut child = Command::new(BIN)
+        .args(["notify", agent, event])
+        .env("TERMOIL_PANE", pane.to_string())
+        .env("TERMOIL_SOCKET", socket_path(dir))
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("run termoil notify");
+    child
+        .stdin
+        .take()
+        .expect("notify stdin")
+        .write_all(input.as_bytes())
+        .expect("write hook input");
+    let status = child.wait().expect("wait notify");
+    assert!(status.success(), "notify exit status {status}");
+    started.elapsed().as_millis()
+}
+
+fn send_frame(dir: &Path, tag: u8, payload: &[u8]) {
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(socket_path(dir)).expect("connect socket");
+    let mut frame = vec![tag];
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).expect("write frame");
+}
+
+#[test]
+#[ignore]
+fn s8_hooks() {
+    let mut h = Harness::recording("s8", 40, 120);
+    let dir = h.dir.clone();
+    h.spawn_panes(3);
+    h.wait_screen("grid", 3000, grid_visible);
+    let ids: Vec<u64> = (1..=3)
+        .map(|p| {
+            pane_field(&status(&dir), p, "id")
+                .as_u64()
+                .expect("pane id")
+        })
+        .collect();
+    h.run_in_pane(1, "sleep 600");
+    h.run_in_pane(2, "sleep 600");
+
+    let before = h.raw_len();
+    let mut notify_ms = vec![
+        hook(
+            &dir,
+            ids[0],
+            "claude",
+            "SessionStart",
+            r#"{"session_id":"s1","cwd":"/tmp/s8","source":"startup"}"#,
+        ),
+        hook(
+            &dir,
+            ids[0],
+            "claude",
+            "UserPromptSubmit",
+            r#"{"session_id":"s1","prompt":"go"}"#,
+        ),
+    ];
+    let started = Instant::now();
+    notify_ms.push(hook(
+        &dir,
+        ids[0],
+        "claude",
+        "PermissionRequest",
+        r#"{"session_id":"s1","tool_name":"Bash"}"#,
+    ));
+    wait_status(&dir, "permission flag", 1000, |s| {
+        pane_field(s, 1, "state") == "needs_you" && pane_field(s, 1, "attention") == true
+    });
+    let flag_ms = started.elapsed().as_millis();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.raw_since(before).contains("needs permission") {
+        assert!(
+            Instant::now() < deadline,
+            "no terminal alert for the permission request"
+        );
+        sleep_ms(20);
+    }
+    let raw = h.raw_since(before);
+    assert!(
+        raw.contains("termoil: pane 1 ("),
+        "alert names pane 1: {raw:?}"
+    );
+    let s = status(&dir);
+    assert_eq!(pane_field(&s, 1, "agent"), "claude");
+    assert_eq!(pane_field(&s, 1, "session"), "s1");
+    assert_eq!(pane_field(&s, 1, "reason"), "permission");
+
+    h.attach(1);
+    h.wait_screen("attached to look", 3000, |s| !grid_visible(s));
+    wait_status(&dir, "no flag on the watched pane", 1000, |s| {
+        pane_field(s, 1, "attention") == false
+    });
+    h.send(b"\x1b[O\x1b[I\x1b[<35;10;5M");
+    sleep_ms(200);
+    h.send(CTRL_SPACE);
+    h.wait_screen("back without an answer", 3000, grid_visible);
+    wait_status(&dir, "unanswered prompt flagged again", 1000, |s| {
+        pane_field(s, 1, "state") == "needs_you" && pane_field(s, 1, "attention") == true
+    });
+
+    h.attach(1);
+    h.wait_screen("attached to the agent", 3000, |s| !grid_visible(s));
+    h.send(b"y");
+    sleep_ms(200);
+    h.send(CTRL_SPACE);
+    h.wait_screen("back to grid", 3000, grid_visible);
+    wait_status(&dir, "answer clears the flag", 1000, |s| {
+        pane_field(s, 1, "attention") == false && pane_field(s, 1, "state") != "needs_you"
+    });
+
+    let before = h.raw_len();
+    notify_ms.push(hook(
+        &dir,
+        ids[0],
+        "claude",
+        "Stop",
+        r#"{"session_id":"s1"}"#,
+    ));
+    wait_status(&dir, "turn end flag", 1000, |s| {
+        pane_field(s, 1, "state") == "done"
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.raw_since(before).contains("finished") {
+        assert!(
+            Instant::now() < deadline,
+            "no terminal alert for the finished turn"
+        );
+        sleep_ms(20);
+    }
+    h.attach(1);
+    h.wait_screen("seen", 3000, |s| !grid_visible(s));
+    h.send(CTRL_SPACE);
+    h.wait_screen("back", 3000, grid_visible);
+    wait_status(&dir, "seen turn is idle", 1000, |s| {
+        pane_field(s, 1, "state") == "idle" && pane_field(s, 1, "attention") == false
+    });
+
+    let old = format!(
+        r#"{{"pane":{},"agent":"claude","event":"PermissionRequest","at_ms":1,"session":"s1"}}"#,
+        ids[0]
+    );
+    send_frame(&dir, 5, old.as_bytes());
+    send_frame(&dir, 5, b"not json");
+    hook(
+        &dir,
+        ids[0],
+        "claude",
+        "UserPromptSubmit",
+        r#"{"session_id":"s1"}"#,
+    );
+    hook(
+        &dir,
+        ids[0],
+        "claude",
+        "SessionStart",
+        r#"{"session_id":"nested"}"#,
+    );
+    hook(
+        &dir,
+        ids[0],
+        "claude",
+        "PermissionRequest",
+        r#"{"session_id":"nested"}"#,
+    );
+    sleep_ms(300);
+    let s = status(&dir);
+    assert_eq!(
+        pane_field(&s, 1, "attention"),
+        false,
+        "old or nested event flagged pane 1: {s}"
+    );
+    assert_eq!(pane_field(&s, 1, "session"), "s1");
+
+    hook(
+        &dir,
+        ids[1],
+        "claude",
+        "SessionStart",
+        r#"{"session_id":"crash"}"#,
+    );
+    hook(
+        &dir,
+        ids[1],
+        "claude",
+        "UserPromptSubmit",
+        r#"{"session_id":"crash"}"#,
+    );
+    wait_status(&dir, "pane 2 hooked", 1000, |s| {
+        pane_field(s, 2, "agent") == "claude"
+    });
+    h.attach(2);
+    h.wait_screen("attached pane 2", 3000, |s| !grid_visible(s));
+    h.send(b"\x03");
+    sleep_ms(300);
+    h.send(CTRL_SPACE);
+    h.wait_screen("back", 3000, grid_visible);
+    wait_status(&dir, "agent gone without SessionEnd", 2000, |s| {
+        pane_field(s, 2, "agent").is_null()
+    });
+
+    let prompt = "sleep 1; printf 'Allow command? [y/n] '; sleep 600";
+    hook(
+        &dir,
+        ids[2],
+        "codex",
+        "SessionStart",
+        r#"{"session_id":"cx"}"#,
+    );
+    h.run_in_pane(3, &format!("sh -c \"{prompt}\""));
+    hook(
+        &dir,
+        ids[2],
+        "codex",
+        "UserPromptSubmit",
+        r#"{"session_id":"cx"}"#,
+    );
+    wait_status(&dir, "codex prompt from the screen", 4000, |s| {
+        pane_field(s, 3, "agent") == "codex" && pane_field(s, 3, "attention") == true
+    });
+    h.run_in_pane(2, &format!("sh -c \"{prompt}\""));
+    hook(
+        &dir,
+        ids[1],
+        "claude",
+        "UserPromptSubmit",
+        r#"{"session_id":"c2"}"#,
+    );
+    sleep_ms(2500);
+    let s = status(&dir);
+    assert_eq!(pane_field(&s, 2, "agent"), "claude");
+    assert_eq!(
+        pane_field(&s, 2, "attention"),
+        false,
+        "claude pane flagged from the screen: {s}"
+    );
+
+    let pty = openpty(None, None).expect("openpty");
+    let started = Instant::now();
+    let out = Command::new(BIN)
+        .args(["notify", "claude", "Stop"])
+        .env("TERMOIL_PANE", ids[0].to_string())
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .stdin(Stdio::from(pty.slave))
+        .output()
+        .expect("notify with a terminal");
+    let tty_ms = started.elapsed().as_millis();
+    assert!(
+        out.status.success() && tty_ms < 300,
+        "notify with a terminal took {tty_ms} ms"
+    );
+    let _busy = std::os::unix::net::UnixListener::bind(dir.join("busy.sock")).expect("bind busy");
+    for sock in [dir.join("nope.sock"), dir.join("busy.sock")] {
+        let started = Instant::now();
+        let out = Command::new(BIN)
+            .args(["notify", "claude", "Stop"])
+            .env("TERMOIL_PANE", "1")
+            .env("TERMOIL_SOCKET", &sock)
+            .stdin(Stdio::null())
+            .output()
+            .expect("notify a missing server");
+        let ms = started.elapsed().as_millis();
+        assert!(
+            out.status.success() && ms < 300,
+            "{}: {ms} ms",
+            sock.display()
+        );
+    }
+    let out = Command::new(BIN)
+        .args(["notify", "claude", "Stop"])
+        .env_remove("TERMOIL_PANE")
+        .env("TERMOIL_SOCKET", dir.join("nope.sock"))
+        .output()
+        .expect("notify outside termoil");
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+
+    let server = h.server();
+    let _ = h.leave();
+    let started = Instant::now();
+    hook(
+        &dir,
+        ids[0],
+        "claude",
+        "UserPromptSubmit",
+        r#"{"session_id":"s1"}"#,
+    );
+    hook(
+        &dir,
+        ids[0],
+        "claude",
+        "PermissionRequest",
+        r#"{"session_id":"s1","tool_name":"Edit"}"#,
+    );
+    wait_status(&dir, "flag with no client", 1000, |s| {
+        pane_field(s, 1, "state") == "needs_you"
+    });
+    let no_client_ms = started.elapsed().as_millis();
+    if cfg!(target_os = "macos") {
+        let log = dir.join("osascript.log");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("needs permission")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "no system notification with no client"
+            );
+            sleep_ms(50);
+        }
+    }
+    let events =
+        fs::read_to_string(dir.join(".local/state/termoil/events.jsonl")).expect("event log");
+    assert!(events.contains(r#""kind":"alert""#) && events.contains(r#""cause":"seen""#));
+    let stats = Command::new(BIN)
+        .arg("stats")
+        .env("HOME", &dir)
+        .output()
+        .expect("stats");
+    assert!(String::from_utf8_lossy(&stats.stdout).contains("Median wait for you"));
+
+    let mut h = Harness::open(dir.clone(), 40, 120, true, Some(server), &dir, None);
+    (h.panes, h.selected) = (3, 0);
+    h.wait_screen("grid after reconnect", 3000, grid_visible);
+    let max_notify = notify_ms.iter().max().copied().unwrap_or(0);
+    println!(
+        "S8 hooks ok: notify <= {max_notify} ms, permission flagged in {flag_ms} ms, {no_client_ms} ms with no client, notify with a tty {tty_ms} ms"
+    );
+    assert!(max_notify < 200, "notify took {max_notify} ms");
+    h.assert_alive("hooks");
+    h.quit();
+}
+
+#[test]
+#[ignore]
+fn s8_setup() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("termoil-stress-s8s-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for sub in [".claude", ".codex", "dotfiles", "sock"] {
+        fs::create_dir_all(dir.join(sub)).expect("create dirs");
+    }
+    let claude = dir.join("dotfiles/claude.json");
+    let original = r#"{"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "afplay a.aiff"}]}]}}"#;
+    fs::write(&claude, original).expect("write claude settings");
+    symlink(&claude, dir.join(".claude/settings.json")).expect("symlink settings");
+    let codex = dir.join(".codex/hooks.json");
+    fs::write(&codex, "{ not json").expect("write codex hooks");
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .args(args)
+            .env("HOME", &dir)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env("TERMOIL_SOCKET", dir.join("sock/t.sock"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run termoil");
+        assert!(
+            out.status.success(),
+            "termoil {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let json = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).expect("read json")).expect("parse json")
+    };
+
+    let out = run(&["setup", "--yes"]);
+    assert!(out.contains("is not valid JSON"), "setup output: {out}");
+    assert_eq!(fs::read_to_string(&codex).expect("codex"), "{ not json");
+    assert!(fs::symlink_metadata(dir.join(".claude/settings.json"))
+        .expect("link")
+        .file_type()
+        .is_symlink());
+    let doc = json(&claude);
+    assert_eq!(
+        doc["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "afplay a.aiff"
+    );
+    assert_eq!(doc["hooks"].as_object().expect("hooks").len(), 8);
+    assert!(fs::read_dir(dir.join("dotfiles"))
+        .expect("dotfiles")
+        .any(|e| e
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".bak")));
+    let once = fs::read_to_string(&claude).expect("claude");
+    let out = run(&["setup", "--yes"]);
+    assert_eq!(
+        fs::read_to_string(&claude).expect("claude"),
+        once,
+        "second setup changed the file: {out}"
+    );
+
+    fs::write(&codex, "{}").expect("fix codex");
+    let out = run(&["setup", "--yes"]);
+    assert!(out.contains("/hooks"), "setup output: {out}");
+    assert_eq!(
+        json(&codex)["hooks"]
+            .as_object()
+            .expect("codex hooks")
+            .len(),
+        5
+    );
+    let doctor = run(&["doctor"]);
+    assert!(
+        doctor.contains("ok   claude hooks")
+            && doctor.contains("ok   codex hooks")
+            && doctor.contains("warn socket:"),
+        "doctor: {doctor}"
+    );
+
+    run(&["setup", "--uninstall", "--yes"]);
+    assert_eq!(
+        json(&claude),
+        serde_json::from_str::<serde_json::Value>(original).expect("original")
+    );
+    assert_eq!(json(&codex), serde_json::json!({}));
+    println!(
+        "S8 setup ok: symlinked settings, malformed file refused, idempotent, doctor, uninstall"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn s8_restore() {
+    let mut h = Harness::recording("s8r", 40, 120);
+    let dir = h.dir.clone();
+    for (agent, session) in [("claude", "abc-123"), ("codex", "cdx-9")] {
+        write_tool(
+            &dir,
+            agent,
+            &format!(
+                "echo \"$(pwd -P) $*\" >> \"$HOME/{agent}.args\"\n[ \"$1\" = resume ] || printf '{{\"session_id\":\"{session}\",\"cwd\":\"%s/sub\"}}' \"$PWD\" | {BIN} notify {agent} SessionStart\nexec sleep 600\n"
+            ),
+        );
+    }
+    let proj = dir.join("proj");
+    let gone = dir.join("gone");
+    fs::create_dir_all(&proj).expect("create proj");
+    fs::create_dir_all(&gone).expect("create gone");
+    h.spawn_panes(3);
+    h.wait_screen("grid", 3000, grid_visible);
+    h.run_in_pane(1, &format!("cd {} && claude", proj.display()));
+    h.run_in_pane(2, &format!("cd {} && codex", gone.display()));
+    h.run_in_pane(3, &format!("cd {}", proj.display()));
+    h.send(b",plain\r");
+    wait_status(&dir, "agents bound", 3000, |s| {
+        pane_field(s, 1, "session") == "abc-123" && pane_field(s, 2, "session") == "cdx-9"
+    });
+    sleep_ms(1500);
+
+    let out = Command::new(BIN)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .output()
+        .expect("termoil kill");
+    assert!(out.status.success());
+    let _ = h.wait_exit("termoil kill");
+    wait_gone(h.server(), "server after kill");
+    let saved = fs::read_to_string(dir.join(".local/state/termoil/termoil.session.json"))
+        .expect("session file");
+    assert!(
+        saved.contains("abc-123") && saved.contains("cdx-9") && saved.contains("plain"),
+        "{saved}"
+    );
+    fs::remove_dir_all(&gone).expect("remove gone");
+    let session_file = dir.join(".local/state/termoil/termoil.session.json");
+    let out = Command::new(BIN)
+        .env("HOME", &dir)
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .stdin(Stdio::null())
+        .output()
+        .expect("termoil without a terminal");
+    assert!(!out.status.success(), "termoil ran without a terminal");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while std::os::unix::net::UnixStream::connect(socket_path(&dir)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "server started without a terminal still runs"
+        );
+        sleep_ms(100);
+    }
+    let kept = fs::read_to_string(&session_file).expect("session file");
+    assert!(
+        kept.contains("abc-123"),
+        "termoil without a terminal lost the session: {kept}"
+    );
+    fs::write(
+        dir.join(".bashrc"),
+        "sleep 1\nwhile read -t 1 -r line; do :; done\n",
+    )
+    .expect("write bashrc");
+
+    let mut h = Harness::open(dir.clone(), 40, 120, true, None, &dir, Some(b"y\r"));
+    h.panes = 3;
+    h.wait_screen("restored grid", 5000, |s| {
+        grid_visible(s) && s.contents().contains(" 3 panes ")
+    });
+    assert!(
+        h.raw_since(0)
+            .contains("termoil stopped with 3 panes, 2 agents. Restore them?"),
+        "no restore question"
+    );
+    let canon = |p: &Path| {
+        fs::canonicalize(p)
+            .expect("canonical")
+            .display()
+            .to_string()
+    };
+    let claude_args = wait_text(&dir.join("claude.args"), 5000, |t| t.lines().count() >= 2);
+    assert_eq!(
+        claude_args.lines().nth(1),
+        Some(format!("{} -r abc-123", canon(&proj)).as_str())
+    );
+    let codex_args = wait_text(&dir.join("codex.args"), 5000, |t| t.lines().count() >= 2);
+    assert_eq!(
+        codex_args.lines().nth(1),
+        Some(format!("{} resume cdx-9", canon(&dir)).as_str())
+    );
+    let s = status(&dir);
+    assert_eq!(pane_field(&s, 3, "name"), "plain");
+    assert_eq!(pane_field(&s, 1, "agent"), "claude");
+    sleep_ms(2000);
+    let resaved = fs::read_to_string(&session_file).expect("session file");
+    assert!(
+        resaved.contains("cdx-9"),
+        "restore dropped a session the agent has not reported yet: {resaved}"
+    );
+    println!("S8 restore ok: claude -r and codex resume in the start directories after a slow shell startup, missing directory falls back to HOME, names kept, sessions kept until agents report, no-terminal start keeps the session");
+    h.assert_alive("restore");
     h.quit();
 }

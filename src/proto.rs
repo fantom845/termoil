@@ -27,6 +27,8 @@ pub enum ToServer {
         cols: u16,
     },
     Kill,
+    Notify(Vec<u8>),
+    Status,
 }
 
 #[derive(Debug, PartialEq)]
@@ -71,6 +73,8 @@ impl ToServer {
             ToServer::Input(bytes) => frame(2, bytes),
             ToServer::Resize { rows, cols } => frame(3, &size_payload(*rows, *cols)),
             ToServer::Kill => frame(4, &[]),
+            ToServer::Notify(payload) => frame(5, payload),
+            ToServer::Status => frame(6, &[]),
         }
     }
 
@@ -95,6 +99,8 @@ impl ToServer {
                 Ok(ToServer::Resize { rows, cols })
             }
             4 => Ok(ToServer::Kill),
+            5 => Ok(ToServer::Notify(payload)),
+            6 => Ok(ToServer::Status),
             _ => Err(bad()),
         }
     }
@@ -252,6 +258,8 @@ mod tests {
             ToServer::Input(b"\x1b[A".to_vec()),
             ToServer::Resize { rows: 24, cols: 80 },
             ToServer::Kill,
+            ToServer::Notify(br#"{"pane":1}"#.to_vec()),
+            ToServer::Status,
         ];
         let bytes: Vec<u8> = messages.iter().flat_map(ToServer::encode).collect();
         let mut reader = FrameReader::default();

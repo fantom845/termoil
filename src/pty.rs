@@ -8,8 +8,8 @@ use nix::sys::time::{TimeVal, TimeValLike};
 use nix::unistd::{read, write as nix_write, Pid};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const STARTUP_WAIT: Duration = Duration::from_secs(10);
+const RESUME_GRACE: Duration = Duration::from_secs(5);
 const PTY_READ_BUF_SIZE: usize = 16384;
 const PTY_QUEUE_CHUNKS: usize = 16;
 const PTY_TICK_BUDGET_BYTES: usize = 64 * 1024;
@@ -115,6 +117,12 @@ pub struct Pane {
     output_generation: u64,
     input: Vec<u8>,
     dropped_input: bool,
+    screen_reset: bool,
+    startup: Option<(Vec<u8>, Instant)>,
+    typed_at: Option<Instant>,
+    pub resumed: Option<(crate::agent::Agent, String)>,
+    pub id: u64,
+    pub hooked: Option<crate::agent::Hooked>,
     branch: Option<String>,
     pub name: Option<String>,
     pub cwd: PathBuf,
@@ -206,7 +214,9 @@ fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
         return None;
     }
     let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
+    Some(PathBuf::from(
+        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path.to_bytes()),
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -235,7 +245,7 @@ fn git_branch(dir: &Path) -> Option<String> {
 }
 
 impl Pane {
-    pub fn spawn_shell(rows: u16, cols: u16, cwd: &Path) -> Result<Self> {
+    pub fn spawn_shell(rows: u16, cols: u16, cwd: &Path, id: u64) -> Result<Self> {
         let (rows, cols) = clamp_size(rows, cols);
         let size = Winsize {
             ws_row: rows,
@@ -259,7 +269,7 @@ impl Pane {
         command
             .current_dir(&cwd)
             .env("TERM", "xterm-256color")
-            .env(PANE_ENV, "1")
+            .env(PANE_ENV, id.to_string())
             .stdin(Stdio::from(pty.slave.try_clone()?))
             .stdout(Stdio::from(pty.slave.try_clone()?))
             .stderr(Stdio::from(pty.slave));
@@ -294,13 +304,48 @@ impl Pane {
             output_generation: 0,
             input: Vec::new(),
             dropped_input: false,
+            screen_reset: false,
+            startup: None,
+            typed_at: None,
+            resumed: None,
+            hooked: None,
+            id,
             branch: None,
             name: None,
             cwd,
         })
     }
 
+    pub fn type_when_ready(&mut self, bytes: Vec<u8>) {
+        self.startup = Some((bytes, Instant::now()));
+    }
+
+    fn release_startup(&mut self) {
+        let Some((_, since)) = &self.startup else {
+            return;
+        };
+        let editing = nix::sys::termios::tcgetattr(&self.master).is_ok_and(|t| {
+            !t.local_flags
+                .contains(nix::sys::termios::LocalFlags::ICANON)
+        });
+        let ready =
+            editing && self.last_output.is_some() && self.quiet() && self.shell_in_foreground();
+        if ready || since.elapsed() >= STARTUP_WAIT {
+            if let Some((bytes, _)) = self.startup.take() {
+                self.write_bytes(&bytes);
+                self.typed_at = Some(Instant::now());
+            }
+        }
+    }
+
+    pub fn resume_gave_up(&self) -> bool {
+        self.startup.is_none()
+            && self.typed_at.is_none_or(|at| at.elapsed() >= RESUME_GRACE)
+            && self.shell_in_foreground()
+    }
+
     pub fn read_available(&mut self, mut mirror: Option<Mirror>) {
+        self.release_startup();
         self.flush_input();
         let attached = mirror.is_some();
         let mut events = Vec::new();
@@ -316,7 +361,9 @@ impl Pane {
                 mirror(&data);
             }
             self.scanner.feed(&data, &mut events);
-            self.parser.process(&data);
+            if panic::catch_unwind(AssertUnwindSafe(|| self.parser.process(&data))).is_err() {
+                self.reset_screen();
+            }
         }
         if attached {
             self.busy_since = None;
@@ -365,7 +412,27 @@ impl Pane {
             .is_none_or(|at| at.elapsed() >= PROMPT_SETTLE)
     }
 
+    fn reset_screen(&mut self) {
+        let (rows, cols) = self.parser.screen().size();
+        self.parser = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
+        self.screen_reset = true;
+    }
+
+    pub fn take_screen_reset(&mut self) -> bool {
+        std::mem::take(&mut self.screen_reset)
+    }
+
     pub fn replay(&mut self) -> Vec<u8> {
+        match panic::catch_unwind(AssertUnwindSafe(|| self.replay_unguarded())) {
+            Ok(out) => out,
+            Err(_) => {
+                self.reset_screen();
+                Vec::new()
+            }
+        }
+    }
+
+    fn replay_unguarded(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let (rows, cols) = self.parser.screen().size();
         if self.parser.screen().alternate_screen() {
@@ -450,6 +517,15 @@ impl Pane {
             .and_then(|dir| git_branch(&dir))
             .map(|branch| sanitize(&branch))
             .filter(|branch| !branch.is_empty());
+    }
+
+    pub fn shell_in_foreground(&self) -> bool {
+        let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        pgrp == self.child_pid.as_raw()
+    }
+
+    pub fn current_dir(&self) -> PathBuf {
+        process_cwd(self.child_pid.as_raw()).unwrap_or_else(|| self.cwd.clone())
     }
 
     fn foreground_pid(&self) -> libc::pid_t {
@@ -560,18 +636,14 @@ impl Pane {
     }
 }
 
-pub fn reap_exited_children() -> Vec<(Pid, i32)> {
+pub fn reap(pid: Pid) -> Option<i32> {
     use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-    let mut exited = Vec::new();
-    while let Ok(status) = waitpid(None, Some(WaitPidFlag::WNOHANG)) {
-        match status {
-            WaitStatus::StillAlive => break,
-            WaitStatus::Exited(pid, code) => exited.push((pid, code)),
-            WaitStatus::Signaled(pid, signal, _) => exited.push((pid, 128 + signal as i32)),
-            _ => {}
-        }
+    match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+        Ok(WaitStatus::Exited(_, code)) => Some(code),
+        Ok(WaitStatus::Signaled(_, signal, _)) => Some(128 + signal as i32),
+        Ok(_) => None,
+        Err(_) => Some(-1),
     }
-    exited
 }
 
 #[cfg(test)]
@@ -594,6 +666,12 @@ impl Pane {
             output_generation: 0,
             input: Vec::new(),
             dropped_input: false,
+            screen_reset: false,
+            startup: None,
+            typed_at: None,
+            resumed: None,
+            hooked: None,
+            id: 0,
             branch: None,
             name: None,
             cwd: PathBuf::new(),

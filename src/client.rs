@@ -1,5 +1,6 @@
 use crate::attach;
 use crate::proto::{self, FrameReader, ToClient, ToServer};
+use crate::session;
 use anyhow::{Context, Result};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use nix::errno::Errno;
@@ -59,6 +60,64 @@ pub fn kill(socket: &Path) -> Result<String> {
     show_output(&mut stream)
 }
 
+pub fn status_json(socket: &Path) -> Result<Option<serde_json::Value>> {
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return Ok(None);
+    };
+    proto::send(&mut stream, &ToServer::Status.encode())?;
+    let reply = show_output(&mut stream)?;
+    if reply == LOST {
+        anyhow::bail!("the termoil server did not answer. An older termoil server may be running: when your agents are idle, run termoil kill, then termoil");
+    }
+    serde_json::from_str(&reply)
+        .map(Some)
+        .with_context(|| format!("the termoil server answered: {reply}"))
+}
+
+pub fn status(socket: &Path, json: bool) -> Result<String> {
+    let Some(status) = status_json(socket)? else {
+        return Ok(if json {
+            serde_json::json!({"running": false, "panes": []}).to_string()
+        } else {
+            "termoil is not running.".to_string()
+        });
+    };
+    if json {
+        return Ok(status.to_string());
+    }
+    let panes = status["panes"].as_array().cloned().unwrap_or_default();
+    if panes.is_empty() {
+        return Ok("termoil runs with no panes.".to_string());
+    }
+    let lines: Vec<String> = panes
+        .iter()
+        .map(|p| {
+            let text = |key: &str| p[key].as_str().unwrap_or("").to_string();
+            let state = match p["reason"].as_str() {
+                Some(reason) => format!("{} ({reason})", text("state").replace('_', " ")),
+                None => text("state").replace('_', " "),
+            };
+            let since = p["seconds"]
+                .as_u64()
+                .map(|s| format!("{}m{:02}s", s / 60, s % 60))
+                .unwrap_or_default();
+            let name = p["name"]
+                .as_str()
+                .map_or_else(|| text("label"), str::to_string);
+            format!(
+                "{:>2}  {:<24}  {:<6}  {:<24}  {:>7}  {}",
+                p["number"],
+                name.chars().take(24).collect::<String>(),
+                text("agent"),
+                state,
+                since,
+                text("branch")
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
 fn show_output(stream: &mut UnixStream) -> Result<String> {
     let mut frames = FrameReader::default();
     let mut buf = vec![0u8; READ_BUF_SIZE];
@@ -114,11 +173,32 @@ fn forward_input(mut stream: UnixStream, mut size: (u16, u16)) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
+fn ask_restore(socket: &Path) -> bool {
+    let saved = session::load(socket);
+    if saved.is_empty() || unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+        return false;
+    }
+    print!(
+        "termoil stopped with {}. Restore them? [Y/n] ",
+        session::summary(&saved)
+    );
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    let restore = !matches!(answer.trim(), "n" | "N" | "no" | "No");
+    if !restore {
+        session::clear(socket);
+    }
+    restore
+}
+
 fn connect_or_spawn(socket: &Path) -> Result<UnixStream> {
     if let Ok(stream) = UnixStream::connect(socket) {
         return Ok(stream);
     }
-    let log = spawn_server(socket)?;
+    let log = spawn_server(socket, ask_restore(socket))?;
     let deadline = Instant::now() + CONNECT_WAIT;
     loop {
         match UnixStream::connect(socket) {
@@ -133,7 +213,7 @@ fn connect_or_spawn(socket: &Path) -> Result<UnixStream> {
     }
 }
 
-fn spawn_server(socket: &Path) -> Result<std::path::PathBuf> {
+fn spawn_server(socket: &Path, restore: bool) -> Result<std::path::PathBuf> {
     let log = socket.with_extension("log");
     let stderr = std::fs::OpenOptions::new()
         .create(true)
@@ -143,6 +223,7 @@ fn spawn_server(socket: &Path) -> Result<std::path::PathBuf> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("server")
+        .args(restore.then_some("--restore"))
         .env(proto::SOCKET_ENV, socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
