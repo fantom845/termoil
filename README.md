@@ -61,9 +61,9 @@ cargo build --release
 termoil
 ```
 
-Press `n` to spawn a shell and run an agent in it. Press `Enter` (or the pane number, or double-click) to attach to a pane. Press `Ctrl+Space` to come back to the grid.
+Press `n` to start a pane: a shell, Claude Code, Codex or one of your presets. Press `Enter` (or the pane number, or double-click) to attach to a pane. Press `Ctrl+Space` to come back to the grid. Press `?` to see every key.
 
-An attached pane gets the whole terminal. termoil passes its output and your input through unchanged, so scrolling, mouse selection, copy and paste, and key combinations work as they do in a plain terminal. When you attach, termoil clears the terminal's scrollback and replays the pane's last 1000 lines.
+An attached pane gets the whole terminal. termoil passes its output and your input through unchanged, so scrolling, mouse selection, copy and paste, and key combinations work as they do in a plain terminal. When you attach, termoil clears the terminal's scrollback and replays the pane's scrollback (5000 lines by default).
 
 Press `q` to leave termoil. Your panes keep running in the background. Run `termoil` again, in this or any other terminal (an SSH session too), to return to them. New panes start in the directory where you ran `termoil`. If you open termoil in a second terminal, the first one closes. To stop termoil and every pane, press `Q` `Q` or run this outside termoil:
 
@@ -72,6 +72,20 @@ termoil kill
 ```
 
 When termoil stops (`termoil kill`, a reboot, a crash), it saves its panes. The next `termoil` asks to restore them. Each pane comes back in its directory with its name, and each Claude Code or Codex agent resumes its conversation (`claude -r <session>`, `codex resume <session>`).
+
+### New panes
+
+`n` opens a dialog with five fields. `Tab` and `Shift+Tab` move between them, `Enter` starts the pane and `Esc` cancels.
+
+| Field | Meaning |
+|-------|---------|
+| Agent | `shell`, `claude`, `codex` or a preset. `←`/`→` changes it |
+| Directory | Where the pane starts. `~` works |
+| New worktree | A branch name. termoil makes a git worktree for it next to the repository, at `<repo>-<branch>` (`/` becomes `-`), and starts the pane there. An existing branch is checked out; a new branch starts from the directory's current commit. Leave it empty to work in the directory itself |
+| Prompt | The first prompt for the agent. For a shell, a command to run |
+| Name | The pane name. It defaults to the branch |
+
+A Claude Code pane starts with its own `--session-id`, so restore can resume it. If the worktree has an executable `.termoil/setup` script (for example to copy `.env` files and install dependencies), termoil asks once before it runs it, and again only when the script changes. When you close a worktree pane, termoil offers to remove the worktree if it has no changes. The branch stays.
 
 ### Agent hooks
 
@@ -100,9 +114,14 @@ It adds hooks to `~/.claude/settings.json` and `~/.codex/hooks.json` that tell t
 notify = "auto"          # auto, terminal, system, both or off
 sound = false            # play a sound with system notifications
 detach_key = "ctrl-space" # ctrl-space, ctrl-], ctrl-\ or ctrl-<letter>
+scrollback = 5000        # lines kept per pane, at most 50000
+
+[[preset]]               # shows in the n dialog; the prompt is added as the last argument
+name = "opus"
+command = "claude --model opus"
 ```
 
-With `auto`, termoil sends alerts through your terminal while a termoil window is open, and as macOS notifications when none is open. macOS uses Ctrl+Space to switch input sources; if that clashes, `termoil doctor` says so, and you can set another `detach_key`. termoil refuses `ctrl-c`, `ctrl-d`, `ctrl-h`, `ctrl-i`, `ctrl-j`, `ctrl-m`, `ctrl-q`, `ctrl-s` and `ctrl-z`, because programs in the pane need them.
+With `auto`, termoil sends alerts through your terminal while a termoil window is open, and as macOS notifications when none is open. macOS uses Ctrl+Space to switch input sources; if that clashes, `termoil doctor` says so, and you can set another `detach_key`. termoil refuses `ctrl-c`, `ctrl-d`, `ctrl-h`, `ctrl-i`, `ctrl-j`, `ctrl-m`, `ctrl-q`, `ctrl-s` and `ctrl-z`, because programs in the pane need them. Each scrollback line costs memory: 16 panes with a full 5000-line scrollback use about 160 MB.
 
 ## Keybindings
 
@@ -110,18 +129,20 @@ With `auto`, termoil sends alerts through your terminal while a termoil window i
 
 | Key | Action |
 |-----|--------|
-| `n` | Spawn a new shell (max 16) |
+| `n` | Start a new pane (max 16) |
 | `Enter`, double-click | Attach to the selected pane |
 | `1`-`9` | Attach to pane 1-9 |
 | Arrow keys, `h` `j` `k` `l`, `Tab` | Select a pane |
 | `,` | Name the selected pane (an empty name clears it) |
-| `g` | Attach to the next pane that needs you |
-| `]` / `[` | Select the next/previous pane that needs you |
+| `g` | Attach to the next waiting pane (needs you, done or error) |
+| `]` / `[` | Select the next/previous waiting pane |
+| `f` | Show only waiting panes, or every pane again |
 | `a` | Dismiss the alert on the selected pane |
 | `x` `x` | Close the selected pane |
 | `r` `r` | Restart the selected pane |
 | `q`, `Ctrl+C` | Leave termoil. Panes keep running |
 | `Q` `Q` | Stop termoil and every pane (one `Q` is enough when no pane runs) |
+| `?` | Show every key |
 
 ### Attached
 
@@ -147,7 +168,7 @@ To get notification text from your agents:
 - Claude Code sends notifications by default when termoil runs in iTerm2, Ghostty or Kitty. In other terminals, set `"preferredNotifChannel": "terminal_bell"` in `~/.claude/settings.json`.
 - Codex: in `~/.codex/config.toml`, under `[tui]`, set `notifications = true` and `notification_method = "osc9"`. termoil reports panes you are not attached to as unfocused, so Codex sends their alerts.
 
-Each pane title shows its number, its name (or the running program or terminal title), the git branch of the program's working directory, and its state: `working`, `idle`, `waiting`, or `exited`. A hooked pane shows the agent, its state and how long it has been in that state, for example `claude · needs you: permission · 2m`.
+Each pane title shows its number, its name, the agent or program, and the git branch of the program's working directory. On the right, a chip shows the state and how long the pane has been in it, for example `NEEDS YOU · permission · 2m`. The states are `NEEDS YOU` (red, pulsing), `WORKING`, `DONE` (green), `IDLE`, `ERROR` (amber) and `EXITED`. The header counts the panes in each state.
 
 termoil spawns real PTY shells with full terminal emulation (colors, cursor positioning, alternate screen). Claude Code, Codex, Aider, vim and other TUI apps work inside panes.
 

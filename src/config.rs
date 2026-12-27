@@ -72,19 +72,45 @@ impl DetachKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preset {
+    pub name: String,
+    pub command: String,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct File {
     notify: Notify,
     sound: bool,
     detach_key: Option<String>,
+    scrollback: Option<usize>,
+    preset: Vec<Preset>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub const SCROLLBACK: usize = 5000;
+const SCROLLBACK_MAX: usize = 50_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub notify: Notify,
     pub sound: bool,
     pub detach: DetachKey,
+    pub scrollback: usize,
+    pub presets: Vec<Preset>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            notify: Notify::default(),
+            sound: false,
+            detach: DetachKey::default(),
+            scrollback: SCROLLBACK,
+            presets: Vec::new(),
+        }
+    }
 }
 
 pub fn home() -> PathBuf {
@@ -120,7 +146,18 @@ impl Config {
 
     fn parse(text: &str) -> Result<Self> {
         let file: File = toml::from_str(text)?;
+        let scrollback = file.scrollback.unwrap_or(SCROLLBACK);
+        if scrollback > SCROLLBACK_MAX {
+            bail!("scrollback {scrollback}: use at most {SCROLLBACK_MAX} lines");
+        }
+        for preset in &file.preset {
+            if preset.name.trim().is_empty() || preset.command.trim().is_empty() {
+                bail!("each [[preset]] needs a name and a command");
+            }
+        }
         Ok(Self {
+            scrollback,
+            presets: file.preset,
             notify: file.notify,
             sound: file.sound,
             detach: file
@@ -149,6 +186,13 @@ mod tests {
         assert_eq!(config.detach.label(), "Ctrl+]");
         assert_eq!(DetachKey::default().byte(), 0);
         assert_eq!(DetachKey::parse("Ctrl-B").unwrap().label(), "Ctrl+B");
+        assert_eq!(config.scrollback, SCROLLBACK);
+        let config = Config::parse(
+            "scrollback = 200\n[[preset]]\nname = \"review\"\ncommand = \"claude --model opus\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.scrollback, 200);
+        assert_eq!(config.presets[0].command, "claude --model opus");
     }
 
     #[test]
@@ -159,6 +203,8 @@ mod tests {
         assert!(Config::parse("detach_key = \"ctrl-1\"").is_err());
         assert!(Config::parse("detach_key = \"ctrl-m\"").is_err());
         assert!(Config::parse("detach_key = \"ctrl-j\"").is_err());
+        assert!(Config::parse("scrollback = 65536").is_err());
+        assert!(Config::parse("[[preset]]\nname = \"x\"\ncommand = \"\"").is_err());
     }
 
     #[test]

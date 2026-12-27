@@ -27,9 +27,9 @@ const INPUT_QUEUE_MAX: usize = 8 << 20;
 const READER_WAKE_MS: i64 = 50;
 const READER_BACKLOG_WAKE_MS: i64 = 2;
 const MIN_PANE_SIZE: u16 = 2;
-const SCROLLBACK_LINES: usize = 1000;
 const KITTY_STACK_MAX: usize = 32;
-const PROMPT_LINES_ABOVE_CURSOR: usize = 15;
+const PROMPT_LINES_ABOVE_CURSOR: u16 = 15;
+const PROMPT_LINES_BELOW_CURSOR: u16 = 3;
 const WORKING_WINDOW: Duration = Duration::from_millis(1500);
 const TURN_MIN: Duration = Duration::from_secs(2);
 const PROMPT_SETTLE: Duration = Duration::from_millis(500);
@@ -123,6 +123,9 @@ pub struct Pane {
     pub resumed: Option<(crate::agent::Agent, String)>,
     pub id: u64,
     pub hooked: Option<crate::agent::Hooked>,
+    pub worktree: Option<crate::launch::Worktree>,
+    pub watched: Option<(u64, (u16, u16), bool)>,
+    scrollback: usize,
     branch: Option<String>,
     pub name: Option<String>,
     pub cwd: PathBuf,
@@ -198,6 +201,55 @@ fn process_name(pid: libc::pid_t) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn process_argv0(pid: libc::pid_t) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    let ok = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok != 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let ok = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok != 0 {
+        return None;
+    }
+    let args = buf.get(4..size)?;
+    let path_end = args.iter().position(|&b| b == 0)?;
+    let args = &args[path_end..];
+    let start = args.iter().position(|&b| b != 0)?;
+    argv0_name(&args[start..])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_argv0(pid: libc::pid_t) -> Option<String> {
+    argv0_name(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+}
+
+fn argv0_name(args: &[u8]) -> Option<String> {
+    let arg0 = args.split(|&b| b == 0).next()?;
+    let name = arg0.rsplit(|&b| b == b'/').next()?;
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
+#[cfg(target_os = "macos")]
 fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -245,7 +297,13 @@ fn git_branch(dir: &Path) -> Option<String> {
 }
 
 impl Pane {
-    pub fn spawn_shell(rows: u16, cols: u16, cwd: &Path, id: u64) -> Result<Self> {
+    pub fn spawn_shell(
+        rows: u16,
+        cols: u16,
+        cwd: &Path,
+        id: u64,
+        scrollback: usize,
+    ) -> Result<Self> {
         let (rows, cols) = clamp_size(rows, cols);
         let size = Winsize {
             ws_row: rows,
@@ -290,7 +348,7 @@ impl Pane {
         thread::spawn(move || read_loop(reader_fd, tx, stop));
 
         Ok(Self {
-            parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            parser: vt100::Parser::new(rows, cols, scrollback),
             master: pty.master,
             rx,
             reader_stop,
@@ -309,6 +367,9 @@ impl Pane {
             typed_at: None,
             resumed: None,
             hooked: None,
+            worktree: None,
+            watched: None,
+            scrollback,
             id,
             branch: None,
             name: None,
@@ -414,7 +475,7 @@ impl Pane {
 
     fn reset_screen(&mut self) {
         let (rows, cols) = self.parser.screen().size();
-        self.parser = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
+        self.parser = vt100::Parser::new(rows, cols, self.scrollback);
         self.screen_reset = true;
     }
 
@@ -504,6 +565,17 @@ impl Pane {
             .unwrap_or_else(|| "shell".to_string())
     }
 
+    pub fn program(&self) -> Option<String> {
+        if self.shell_in_foreground() {
+            return None;
+        }
+        let pid = self.foreground_pid();
+        process_argv0(pid)
+            .or_else(|| process_name(pid))
+            .map(|name| sanitize(&name))
+            .filter(|name| !name.is_empty())
+    }
+
     pub fn display_name(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.label())
     }
@@ -537,30 +609,45 @@ impl Pane {
         }
     }
 
+    pub fn size(&self) -> (u16, u16) {
+        self.parser.screen().size()
+    }
+
     pub fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
         self.parser.screen().cell(row, col)
     }
 
     pub fn cursor_line(&self) -> String {
         let screen = self.parser.screen();
-        let cursor_row = screen.cursor_position().0 as usize;
-        let contents = screen.contents();
-        contents.lines().nth(cursor_row).unwrap_or("").to_string()
+        let (_, cols) = screen.size();
+        let cursor = screen.cursor_position().0;
+        let mut start = cursor;
+        while start > 0 && screen.row_wrapped(start - 1) {
+            start -= 1;
+        }
+        screen
+            .rows(0, cols)
+            .skip(usize::from(start))
+            .take(usize::from(cursor - start) + 1)
+            .collect()
     }
 
     pub fn lines_near_cursor(&self) -> String {
         let screen = self.parser.screen();
-        let cursor_row = screen.cursor_position().0 as usize;
-        let contents = screen.contents();
-        let lines: Vec<&str> = contents.lines().collect();
-        if lines.is_empty() {
-            return String::new();
+        let (rows, cols) = screen.size();
+        let cursor = screen.cursor_position().0;
+        let start = cursor.saturating_sub(PROMPT_LINES_ABOVE_CURSOR);
+        let end = cursor
+            .saturating_add(PROMPT_LINES_BELOW_CURSOR + 1)
+            .min(rows);
+        let mut text = String::new();
+        for (row, line) in (start..end).zip(screen.rows(0, cols).skip(usize::from(start))) {
+            text.push_str(&line);
+            if !screen.row_wrapped(row) {
+                text.push('\n');
+            }
         }
-
-        let clamped_row = cursor_row.min(lines.len().saturating_sub(1));
-        let start = clamped_row.saturating_sub(PROMPT_LINES_ABOVE_CURSOR);
-        let end = clamped_row + 1;
-        lines[start..end].join("\n")
+        text
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -671,6 +758,9 @@ impl Pane {
             typed_at: None,
             resumed: None,
             hooked: None,
+            worktree: None,
+            watched: None,
+            scrollback: 0,
             id: 0,
             branch: None,
             name: None,
@@ -681,8 +771,25 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
-    use super::{git_branch, Event, InputModes, Pane, FINISHED, SCROLLBACK_LINES};
+    use super::{argv0_name, git_branch, process_argv0, Event, InputModes, Pane, FINISHED};
+    const SCROLLBACK_LINES: usize = 1000;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn program_name_comes_from_argv0() {
+        assert_eq!(
+            argv0_name(b"/Users/me/.local/bin/claude\0--model\0haiku\0").as_deref(),
+            Some("claude")
+        );
+        assert_eq!(argv0_name(b"codex\0").as_deref(), Some("codex"));
+        assert_eq!(argv0_name(b"\0"), None);
+        let own = std::env::args().next().unwrap();
+        let own = own.rsplit('/').next().unwrap();
+        assert_eq!(
+            process_argv0(std::process::id() as i32).as_deref(),
+            Some(own)
+        );
+    }
 
     #[test]
     fn git_branch_reads_head_in_repo_worktree_and_detached() {
@@ -851,6 +958,24 @@ mod tests {
         outer.process(&pane.replay());
         assert!(outer.screen().alternate_screen());
         assert_eq!(outer.screen().contents(), "vim buffer");
+    }
+
+    #[test]
+    fn prompt_text_follows_screen_rows_around_the_cursor() {
+        let mut source = vt100::Parser::new(16, 20, SCROLLBACK_LINES);
+        source.process(b"$ claude --model haiku --settings x.json\r\n\r\n");
+        source.process(b" Trust this repo?\r\n\r\n > No, exit\r\n   Yes, trust it\r\n\r\n");
+        source.process(b" enter to confirm\x1b[7;2H");
+        let pane = Pane::with_parser(source);
+        assert_eq!(pane.cursor_line(), "   Yes, trust it");
+        assert!(pane.lines_near_cursor().contains("enter to confirm"));
+        assert!(pane.lines_near_cursor().contains("Trust this repo?"));
+
+        let mut source = vt100::Parser::new(6, 20, SCROLLBACK_LINES);
+        source.process(b"Do you want to go?\r\n\xe2\x9e\x9c  repo git log --oneline --graph");
+        let pane = Pane::with_parser(source);
+        assert!(pane.cursor_line().starts_with("\u{279c}  repo git log"));
+        assert!(pane.cursor_line().ends_with("--graph"));
     }
 
     #[test]

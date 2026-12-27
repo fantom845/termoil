@@ -255,7 +255,7 @@ impl Harness {
 
     fn spawn_panes(&mut self, count: usize) {
         for _ in 0..count {
-            self.send(b"n");
+            self.send(b"n\r");
             sleep_ms(300);
         }
         self.panes += count;
@@ -610,7 +610,7 @@ fn s3_churn() {
         sleep_ms(20);
         h.send(b"xx");
         sleep_ms(30);
-        h.send(b"n");
+        h.send(b"n\r");
         sleep_ms(60);
         h.send(b"rr");
         sleep_ms(60);
@@ -909,7 +909,7 @@ fn s5_attached_background() {
 
     h.send(b"exit\r");
     h.wait_screen("auto-detach on exit", 5000, |s| {
-        grid_visible(s) && s.contents().contains("exited 0")
+        grid_visible(s) && s.contents().contains("EXITED 0")
     });
     println!("S5 drained_20MB_while_attached={drain_secs:.1}s");
     h.assert_alive("attached background");
@@ -1888,9 +1888,10 @@ fn s8_restore() {
         codex_args.lines().nth(1),
         Some(format!("{} resume cdx-9", canon(&dir)).as_str())
     );
-    let s = status(&dir);
-    assert_eq!(pane_field(&s, 3, "name"), "plain");
-    assert_eq!(pane_field(&s, 1, "agent"), "claude");
+    wait_status(&dir, "restored claude bound", 5000, |s| {
+        pane_field(s, 1, "agent") == "claude"
+    });
+    assert_eq!(pane_field(&status(&dir), 3, "name"), "plain");
     sleep_ms(2000);
     let resaved = fs::read_to_string(&session_file).expect("session file");
     assert!(
@@ -1899,5 +1900,384 @@ fn s8_restore() {
     );
     println!("S8 restore ok: claude -r and codex resume in the start directories after a slow shell startup, missing directory falls back to HOME, names kept, sessions kept until agents report, no-terminal start keeps the session");
     h.assert_alive("restore");
+    h.quit();
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.email=s9@example.com",
+            "-c",
+            "user.name=s9",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn canon(path: &Path) -> String {
+    fs::canonicalize(path)
+        .expect("canonical path")
+        .display()
+        .to_string()
+}
+
+fn open_dialog(h: &mut Harness) {
+    h.send(b"n");
+    h.wait_screen("new pane dialog", 3000, |s| {
+        s.contents().contains("New pane")
+    });
+}
+
+fn type_keys(h: &mut Harness, keys: &[&[u8]]) {
+    for key in keys {
+        h.send(key);
+        sleep_ms(60);
+    }
+}
+
+#[test]
+#[ignore]
+fn s9_workflow() {
+    let mut h = Harness::recording("s9", 40, 160);
+    let dir = h.dir.clone();
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join(".termoil")).expect("create repo");
+    fs::write(repo.join("README.md"), "s9\n").expect("write readme");
+    let setup = repo.join(".termoil/setup");
+    fs::write(&setup, "#!/bin/sh\npwd -P >> \"$HOME/setup.log\"\n").expect("write setup");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&setup, fs::Permissions::from_mode(0o755)).expect("chmod setup");
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "init"]);
+    write_tool(
+        &dir,
+        "claude",
+        "echo \"$(pwd -P) $*\" >> \"$HOME/claude.args\"\nexec sleep 600\n",
+    );
+    let repo_text = repo.display().to_string();
+    h.wait_screen("grid", 3000, grid_visible);
+
+    open_dialog(&mut h);
+    type_keys(&mut h, &[b"\t\x15/nonexistent/s9\r"]);
+    h.wait_screen("missing directory", 3000, |s| {
+        s.contents().contains("is not a directory")
+    });
+    type_keys(&mut h, &[b"\x15", repo_text.as_bytes(), b"\tbad..name\r"]);
+    h.wait_screen("bad branch", 3000, |s| {
+        s.contents().contains("is not a valid branch name")
+    });
+    h.send(b"\x1b");
+    h.wait_screen("dialog closed", 3000, |s| {
+        !s.contents().contains("New pane")
+    });
+
+    let wt1 = dir.join("repo-feat-s9-one");
+    open_dialog(&mut h);
+    type_keys(
+        &mut h,
+        &[
+            b"\x1b[C",
+            b"\t\x15",
+            repo_text.as_bytes(),
+            b"\tfeat/s9-one\tfix it's bug\tauth",
+        ],
+    );
+    h.wait_screen("worktree preview", 3000, |s| {
+        s.contents().contains("repo-feat-s9-one")
+    });
+    h.send(b"\r");
+    h.wait_screen("setup question", 10000, |s| {
+        s.contents().contains("run .termoil/setup")
+    });
+    assert!(wt1.is_dir(), "worktree was not created");
+    h.send(b"y");
+    let args = wait_text(&dir.join("claude.args"), 10000, |t| t.lines().count() >= 1);
+    let line = args.lines().next().expect("claude args");
+    let prefix = format!("{} --session-id ", canon(&wt1));
+    assert!(
+        line.starts_with(&prefix) && line.ends_with(" fix it's bug"),
+        "{line}"
+    );
+    let session = line[prefix.len()..].split(' ').next().expect("session");
+    assert_eq!(session.len(), 36, "{line}");
+    let setup_log = wait_text(&dir.join("setup.log"), 5000, |t| t.lines().count() >= 1);
+    assert_eq!(setup_log.lines().next(), Some(canon(&wt1).as_str()));
+    wait_status(&dir, "worktree pane", 5000, |s| {
+        pane_field(s, 1, "branch") == "feat/s9-one"
+    });
+    let s = status(&dir);
+    assert_eq!(pane_field(&s, 1, "name"), "auth");
+    assert_eq!(
+        pane_field(&s, 1, "worktree")
+            .as_str()
+            .map(|p| canon(Path::new(p))),
+        Some(canon(&wt1))
+    );
+
+    let wt2 = dir.join("repo-feat-s9-two");
+    open_dialog(&mut h);
+    type_keys(
+        &mut h,
+        &[b"\t\x15", repo_text.as_bytes(), b"\tfeat/s9-two\r"],
+    );
+    let args = wait_text(&dir.join("claude.args"), 10000, |t| t.lines().count() >= 2);
+    let line = args.lines().nth(1).expect("second claude");
+    let prefix = format!("{} --session-id ", canon(&wt2));
+    assert!(
+        line.starts_with(&prefix) && line.len() == prefix.len() + 36,
+        "{line}"
+    );
+    wait_text(&dir.join("setup.log"), 5000, |t| t.lines().count() >= 2);
+    assert!(
+        !h.screen(|s| s.contents().contains("run .termoil/setup")),
+        "trusted setup asked again"
+    );
+
+    fs::write(&setup, "#!/bin/sh\necho changed >> \"$HOME/setup.log\"\n").expect("change setup");
+    git(&repo, &["commit", "-qam", "change setup"]);
+    let wt3 = dir.join("repo-feat-s9-three");
+    open_dialog(&mut h);
+    type_keys(
+        &mut h,
+        &[b"\t\x15", repo_text.as_bytes(), b"\tfeat/s9-three\r"],
+    );
+    h.wait_screen("changed setup asks again", 10000, |s| {
+        s.contents().contains("run .termoil/setup")
+    });
+    h.send(b"\x1b");
+    wait_text(&dir.join("claude.args"), 10000, |t| t.lines().count() >= 3);
+    sleep_ms(500);
+    assert_eq!(
+        fs::read_to_string(dir.join("setup.log"))
+            .expect("setup log")
+            .lines()
+            .count(),
+        2,
+        "a skipped setup ran"
+    );
+
+    h.send(b"\x1b[Z");
+    sleep_ms(100);
+    h.send(b"xx");
+    h.wait_screen("remove question", 5000, |s| {
+        s.contents().contains("Remove worktree")
+    });
+    h.send(b"y");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while wt2.exists() {
+        assert!(Instant::now() < deadline, "clean worktree was not removed");
+        sleep_ms(100);
+    }
+    assert!(!git(&repo, &["worktree", "list"]).contains("s9-two"));
+    assert!(git(&repo, &["branch", "--list", "feat/s9-two"]).contains("feat/s9-two"));
+
+    fs::write(wt3.join("scratch.txt"), "work in progress\n").expect("dirty worktree");
+    h.send(b"xx");
+    h.wait_screen("dirty worktree kept", 5000, |s| {
+        s.contents().contains("it has changes")
+    });
+    assert!(wt3.join("scratch.txt").exists());
+
+    open_dialog(&mut h);
+    type_keys(&mut h, &[b"\x1b[D", b"\t\t\t", b"echo s9-shell-$((6*7))\r"]);
+    h.wait_screen("shell preset command", 5000, |s| {
+        s.contents().contains("s9-shell-42")
+    });
+
+    h.send(b"?");
+    h.wait_screen("help", 3000, |s| {
+        s.contents().contains("Press any key to close this help")
+    });
+    h.send(b"z");
+    h.wait_screen("help closed", 3000, |s| {
+        !s.contents().contains("Press any key to close this help")
+    });
+    h.send(b"f");
+    h.wait_screen("empty filter", 3000, |s| {
+        s.contents().contains("No pane is waiting for you")
+    });
+    let id = pane_field(&status(&dir), 1, "id")
+        .as_u64()
+        .expect("pane id");
+    hook(
+        &dir,
+        id,
+        "claude",
+        "SessionStart",
+        &format!("{{\"session_id\":\"{session}\",\"source\":\"startup\"}}"),
+    );
+    hook(
+        &dir,
+        id,
+        "claude",
+        "PermissionRequest",
+        &format!("{{\"session_id\":\"{session}\",\"tool_name\":\"Bash\"}}"),
+    );
+    h.wait_screen("filter shows the waiting pane", 3000, |s| {
+        let text = s.contents();
+        text.contains("NEEDS YOU") && text.contains("auth") && !text.contains("s9-shell-42")
+    });
+    h.send(b"f");
+    h.wait_screen("filter off", 3000, |s| s.contents().contains("s9-shell-42"));
+
+    let out = Command::new(BIN)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .output()
+        .expect("termoil kill");
+    assert!(out.status.success());
+    let _ = h.wait_exit("termoil kill");
+    wait_gone(h.server(), "server after kill");
+    let saved = fs::read_to_string(dir.join(".local/state/termoil/termoil.session.json"))
+        .expect("session file");
+    assert!(saved.contains("repo-feat-s9-one"), "{saved}");
+    println!("S9 workflow ok: dialog errors, claude preset on a new worktree with a slash in the branch, setup asked once and trusted, changed setup asked again and skipped, clean worktree removed, dirty worktree kept, shell preset command, help, filter, worktree saved");
+}
+
+fn client_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![tag];
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[test]
+#[ignore]
+fn s9_slow_client() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut h = Harness::start("s9s", 40, 120);
+    let dir = h.dir.clone();
+    h.spawn_panes(2);
+    h.run_in_pane(1, "sleep 2; yes s9flood");
+    let pid = h.server();
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(socket_path(&dir)).expect("connect socket");
+    let mut hello = 1u16.to_be_bytes().to_vec();
+    hello.extend_from_slice(&40u16.to_be_bytes());
+    hello.extend_from_slice(&120u16.to_be_bytes());
+    hello.extend_from_slice(dir.as_os_str().as_bytes());
+    stream
+        .write_all(&client_frame(1, &hello))
+        .expect("send hello");
+    stream
+        .write_all(&client_frame(2, b"1"))
+        .expect("attach pane 1");
+    let _ = h.wait_exit("second client takes over");
+
+    let mut worst = 0;
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        let started = Instant::now();
+        let s = status(&dir);
+        worst = worst.max(started.elapsed().as_millis());
+        assert_eq!(s["panes"].as_array().map(Vec::len), Some(2));
+        sleep_ms(200);
+    }
+    let rss = rss_kb(pid);
+    assert!(
+        worst < 1000,
+        "status took {worst} ms while the client did not read"
+    );
+    assert!(rss < 300_000, "server RSS {rss} KB with a stalled client");
+
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("read timeout");
+    let mut pending = Vec::new();
+    let mut output = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Ok(n @ 1..) = stream.read(&mut buf) {
+            pending.extend_from_slice(&buf[..n]);
+        }
+        while pending.len() >= 5 {
+            let tag = pending[0];
+            let len = u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
+            assert!(tag == 1 || tag == 2, "bad frame tag {tag}");
+            assert!(len <= 4 << 20, "frame of {len} bytes");
+            if pending.len() < 5 + len {
+                break;
+            }
+            output.extend_from_slice(&pending[5..5 + len]);
+            pending.drain(..5 + len);
+        }
+    }
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("s9flood"), "no flood output after the stall");
+    assert!(
+        text.contains("\u{18}\u{1b}[?2026h"),
+        "the server did not repaint after dropping output"
+    );
+    let out = Command::new(BIN)
+        .arg("kill")
+        .env("TERMOIL_SOCKET", socket_path(&dir))
+        .output()
+        .expect("termoil kill");
+    assert!(out.status.success());
+    wait_gone(pid, "server after kill");
+    println!("S9 slow client ok: status in at most {worst} ms while the client did not read, RSS {rss} KB, valid frames and a repaint after the stall");
+}
+
+fn cpu_ms(pid: u32) -> u64 {
+    let out = Command::new("ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps time");
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut total = 0.0;
+    for part in text.split(':') {
+        total = total * 60.0 + part.parse::<f64>().unwrap_or(0.0);
+    }
+    (total * 1000.0) as u64
+}
+
+#[test]
+#[ignore]
+fn s9_sixteen_panes() {
+    let mut h = Harness::recording("s9m", 50, 200);
+    h.spawn_panes(16);
+    h.wait_screen("16 panes", 10000, |s| {
+        grid_visible(s) && s.contents().contains(" 16 panes ")
+    });
+    let pid = h.server();
+    sleep_ms(3000);
+    let before = cpu_ms(pid);
+    sleep_ms(10_000);
+    let idle = (cpu_ms(pid) - before) as f64 / 100.0;
+    for pane in 1..=16 {
+        h.run_in_pane(
+            pane,
+            "sleep 1; seq -f 'scrollback line %g with enough text to fill a tile row' 1 6000",
+        );
+    }
+    sleep_ms(8000);
+    let rss = rss_kb(pid);
+    let idle_limit = if std::env::var("STRESS_PROFILE").as_deref() == Ok("ci") {
+        24.0
+    } else {
+        8.0
+    };
+    assert!(
+        idle < idle_limit,
+        "idle server used {idle:.1}% CPU with 16 panes"
+    );
+    assert!(rss < 300_000, "server RSS {rss} KB with 16 full panes");
+    println!("S9 sixteen panes: idle CPU {idle:.1}% with a client and 16 shells, RSS {rss} KB with 5000 lines of scrollback in each");
     h.quit();
 }
