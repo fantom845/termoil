@@ -1888,9 +1888,10 @@ fn s8_restore() {
         codex_args.lines().nth(1),
         Some(format!("{} resume cdx-9", canon(&dir)).as_str())
     );
-    let s = status(&dir);
-    assert_eq!(pane_field(&s, 3, "name"), "plain");
-    assert_eq!(pane_field(&s, 1, "agent"), "claude");
+    wait_status(&dir, "restored claude bound", 5000, |s| {
+        pane_field(s, 1, "agent") == "claude"
+    });
+    assert_eq!(pane_field(&status(&dir), 3, "name"), "plain");
     sleep_ms(2000);
     let resaved = fs::read_to_string(&session_file).expect("session file");
     assert!(
