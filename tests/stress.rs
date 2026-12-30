@@ -2184,7 +2184,14 @@ fn s9_slow_client() {
     let mut h = Harness::start("s9s", 40, 120);
     let dir = h.dir.clone();
     h.spawn_panes(2);
-    h.run_in_pane(1, "sleep 2; yes s9flood");
+    let flooded = dir.join("flooded");
+    h.run_in_pane(
+        1,
+        &format!(
+            "sleep 2; yes s9flood | head -c 10000000 | cat; touch {}",
+            flooded.display()
+        ),
+    );
     let pid = h.server();
     let mut stream =
         std::os::unix::net::UnixStream::connect(socket_path(&dir)).expect("connect socket");
@@ -2201,14 +2208,20 @@ fn s9_slow_client() {
     let _ = h.wait_exit("second client takes over");
 
     let mut worst = 0;
-    let end = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < end {
+    let flood_started = Instant::now();
+    let deadline = flood_started + Duration::from_secs(60);
+    while !flooded.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "10 MB of output did not finish while the client did not read"
+        );
         let started = Instant::now();
         let s = status(&dir);
         worst = worst.max(started.elapsed().as_millis());
         assert_eq!(s["panes"].as_array().map(Vec::len), Some(2));
         sleep_ms(200);
     }
+    let flood_secs = flood_started.elapsed().as_secs_f64();
     let rss = rss_kb(pid);
     assert!(
         worst < 1000,
@@ -2252,7 +2265,7 @@ fn s9_slow_client() {
         .expect("termoil kill");
     assert!(out.status.success());
     wait_gone(pid, "server after kill");
-    println!("S9 slow client ok: status in at most {worst} ms while the client did not read, RSS {rss} KB, valid frames and a repaint after the stall");
+    println!("S9 slow client ok: 10 MB flood in {flood_secs:.1} s, status in at most {worst} ms while the client did not read, RSS {rss} KB, valid frames and a repaint after the stall");
 }
 
 fn cpu_ms(pid: u32) -> u64 {
