@@ -335,6 +335,27 @@ impl Harness {
     }
 }
 
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        let _ = Command::new(BIN)
+            .arg("kill")
+            .env("TERMOIL_SOCKET", socket_path(&self.dir))
+            .output();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(self.server) && Instant::now() < deadline {
+            sleep_ms(50);
+        }
+        if alive(self.server) {
+            unsafe { libc::kill(self.server as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn write_tool(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
